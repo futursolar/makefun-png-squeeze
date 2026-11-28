@@ -115,9 +115,15 @@ const wasm = wasmInstance.exports as {
   compute_tsp_palette_order: (width: number, height: number, nCols: number) => void;
   filter_samples_mode: (width: number, height: number, bpp: number, mode: number) => number;
   estimate_raw_bytes: (rawLen: number, bpp: number, stridePlus1: number) => number;
+  optimize_band_filters_dual: (width: number, height: number, bpp: number, effortScale: number) => number;
   polish_raw_filters: (width: number, height: number, bpp: number) => number;
   zopfli_compress_raw: (rawLen: number, bpp: number, stridePlus1: number, effortScale: number) => number;
 };
+
+interface ShadowMeta {
+  prim: Int16Array;
+  g: Uint8Array;
+}
 
 interface FormSpec {
   id: number;
@@ -127,6 +133,462 @@ interface FormSpec {
   plte: Uint8Array | null;
   trns: Uint8Array | null;
   modes: number[];
+  shadowMeta: ShadowMeta | null;
+}
+
+interface HubRamp {
+  bg: number;
+  fg: number;
+  pts: number[];
+  score: number;
+}
+
+interface CrispJump {
+  pts: number[];
+  score: number;
+}
+
+interface HubSpec {
+  bg: number;
+  pos: number[] | null;
+  neg: number[] | null;
+}
+
+// Smooth-CC Multi-Hub Sign-Aligned Shadow-PLTE builder for opaque 8-bit greyscale images with free palette slots.
+// Maps anti-aliased UI text ramps [bg, c1, c2, c3, fg] to consecutive palette indices while preserving smooth
+// photo gradients via shadow duplicate entries for overlapping ramp values (never duplicating hub backgrounds).
+function buildGreyShadowPlteForms(g: Uint8Array, width: number, height: number, nextIdRef: { id: number }): FormSpec[] {
+  const n = width * height;
+  const hist = new Int32Array(256);
+  for (let i = 0; i < n; i++) hist[g[i]]++;
+  let usedCount = 0;
+  for (let v = 0; v < 256; v++) if (hist[v] > 0) usedCount++;
+  const freeSlots = 256 - usedCount;
+  if (freeSlots < 1) return [];
+
+  const W = new Int32Array(256 * 256);
+  for (let y = 0; y < height; y++) {
+    const ro = y * width;
+    for (let x = 0; x < width; x++) {
+      const c = g[ro + x];
+      if (x > 0) { const l = g[ro + x - 1]; if (c !== l) { W[c * 256 + l]++; W[l * 256 + c]++; } }
+      if (y > 0) { const u = g[ro - width + x]; if (c !== u) { W[c * 256 + u]++; W[u * 256 + c]++; } }
+    }
+  }
+
+  const smoothW = new Int32Array(256);
+  const isSmooth = new Uint8Array(256);
+  for (let v = 0; v < 256; v++) {
+    if (hist[v] === 0) continue;
+    let sw = 0;
+    if (v > 0) sw += W[v * 256 + (v - 1)];
+    if (v < 255) sw += W[v * 256 + (v + 1)];
+    if (v > 1) sw += (W[v * 256 + (v - 2)] >> 1);
+    if (v < 254) sw += (W[v * 256 + (v + 2)] >> 1);
+    smoothW[v] = sw;
+    if (sw >= 220) isSmooth[v] = 1;
+  }
+
+  const rawHubs: { bg: number; jw: number; count: number }[] = [];
+  for (let bg = 0; bg < 256; bg++) {
+    if (hist[bg] < 12000) continue;
+    let jw = 0;
+    for (let o = 0; o < 256; o++) if (Math.abs(o - bg) >= 8) jw += W[bg * 256 + o];
+    if (jw >= 1500) rawHubs.push({ bg, jw, count: hist[bg] });
+  }
+  rawHubs.sort((a, b) => (b.count * Math.sqrt(b.jw)) - (a.count * Math.sqrt(a.jw)) || a.bg - b.bg);
+  if (rawHubs.length === 0) return [];
+
+  const findHubRamps = (bg: number, forbidSet: Set<number>): HubRamp[] => {
+    const cands: HubRamp[] = [];
+    for (let fg = 0; fg < 256; fg++) {
+      if (Math.abs(fg - bg) < 20 || hist[fg] < 200 || forbidSet.has(fg)) continue;
+      const pickStep = (k: number, leftV: number, rightV: number, useMin: boolean): number => {
+        const target = Math.round((fg * k + bg * (4 - k)) / 4);
+        let bv = -1;
+        let bw = -1;
+        for (let d = -1; d <= 1; d++) {
+          const c = target + d;
+          if (c < 0 || c > 255 || hist[c] === 0 || forbidSet.has(c)) continue;
+          const wl = W[leftV * 256 + c];
+          const wr = W[rightV * 256 + c];
+          const baseW = useMin ? (Math.min(wl, wr) * 2 + wl + wr) : (wl + wr);
+          const w = baseW * (d === 0 ? 5 : 3);
+          if (w > bw) { bw = w; bv = c; }
+        }
+        return bw > 0 ? bv : -1;
+      };
+      const c2 = pickStep(2, bg, fg, true);
+      if (c2 < 0) continue;
+      const c1 = pickStep(1, bg, c2, false);
+      if (c1 < 0) continue;
+      const c3 = pickStep(3, c2, fg, false);
+      if (c3 < 0) continue;
+      const pts = [bg, c1, c2, c3, fg];
+      if (new Set(pts).size < 5) continue;
+      const [p0, p1, p2, p3, p4] = pts;
+      const wBgC2 = W[p0 * 256 + p2];
+      const wC2Fg = W[p2 * 256 + p4];
+      const wC1 = W[p0 * 256 + p1] + W[p1 * 256 + p2];
+      const wC3 = W[p2 * 256 + p3] + W[p3 * 256 + p4];
+      const wFgConn = W[p0 * 256 + p4] + wC2Fg + W[p3 * 256 + p4];
+      if (wBgC2 < 200 || wC2Fg < 200 || wFgConn < 600 || wC1 < 150 || wC3 < 150) continue;
+      if (wFgConn * 2 < smoothW[p4]) continue;
+      let score = 0;
+      for (let i = 0; i < 5; i++) {
+        for (let j = i + 1; j < 5; j++) {
+          if (Math.abs(pts[i] - pts[j]) >= 6) score += W[pts[i] * 256 + pts[j]];
+        }
+      }
+      if (score >= 2000) cands.push({ bg, fg, pts, score });
+    }
+    cands.sort((a, b) => b.score - a.score || a.fg - b.fg);
+    return cands;
+  };
+
+  const findCrispNbr = (bg: number, excludeSet: Set<number>): CrispJump | null => {
+    let bestV = -1;
+    let bestW = 0;
+    for (let v = 0; v < 256; v++) {
+      if (Math.abs(v - bg) < 8 || excludeSet.has(v)) continue;
+      const w = W[bg * 256 + v];
+      if (w >= 1800 && w * 2 > smoothW[v] && w > bestW) { bestW = w; bestV = v; }
+    }
+    return bestV >= 0 ? { pts: [bg, bestV], score: bestW } : null;
+  };
+
+  interface SelectedHub {
+    bg: number;
+    jw: number;
+    count: number;
+    r1: HubRamp | null;
+    r2: HubRamp | null;
+    crispNoR2: CrispJump | null;
+  }
+
+  const selectedHubs: SelectedHub[] = [];
+  const selectedBgSet = new Set<number>();
+  const claimedRampPts = new Set<number>();
+
+  for (const h of rawHubs) {
+    if (selectedHubs.length >= 3) break;
+    if (claimedRampPts.has(h.bg) && h.count < 60000) continue;
+    const rs = findHubRamps(h.bg, selectedBgSet);
+    let r1: HubRamp | null = null;
+    let r2: HubRamp | null = null;
+    if (rs.length > 0) {
+      r1 = rs[0];
+      const r1Set = new Set(r1.pts);
+      for (let k = 1; k < rs.length; k++) {
+        if (rs[k].score >= 2000 && rs[k].pts.slice(1).every((v) => !r1Set.has(v))) {
+          r2 = rs[k];
+          break;
+        }
+      }
+    }
+    const excl = new Set<number>([...selectedBgSet, h.bg]);
+    if (r1) for (const v of r1.pts) excl.add(v);
+    const crispNoR2 = findCrispNbr(h.bg, excl);
+    if (!r1 && !crispNoR2) continue;
+
+    selectedHubs.push({ ...h, r1, r2, crispNoR2 });
+    selectedBgSet.add(h.bg);
+    if (r1) for (let k = 1; k < r1.pts.length; k++) claimedRampPts.add(r1.pts[k]);
+    if (r2) for (let k = 1; k < r2.pts.length; k++) claimedRampPts.add(r2.pts[k]);
+  }
+  if (selectedHubs.length === 0) return [];
+
+  const seenPlteKey = new Set<string>();
+
+  const buildFromHubSpecs = (hubSpecsIn: HubSpec[], preserveBgSmooth: boolean): FormSpec | null => {
+    const bgSet = new Set(hubSpecsIn.map((s) => s.bg));
+    const hubSpecs: HubSpec[] = hubSpecsIn
+      .map((s) => ({
+        bg: s.bg,
+        pos: s.pos && !s.pos.slice(1).some((v) => bgSet.has(v)) ? s.pos.slice() : null,
+        neg: s.neg && !s.neg.slice(1).some((v) => bgSet.has(v)) ? s.neg.slice() : null,
+      }))
+      .filter((s) => s.pos || s.neg);
+    if (hubSpecs.length === 0) return null;
+
+    const computeUsage = (specs: HubSpec[]) => {
+      const usedInHub = new Int32Array(256);
+      const bgs = new Set(specs.map((s) => s.bg));
+      for (const hs of specs) {
+        usedInHub[hs.bg]++;
+        if (hs.pos) for (let k = 1; k < hs.pos.length; k++) usedInHub[hs.pos[k]]++;
+        if (hs.neg) for (let k = 1; k < hs.neg.length; k++) usedInHub[hs.neg[k]]++;
+      }
+      let needShadows = 0;
+      const keepInSmooth = new Uint8Array(256);
+      for (let v = 0; v < 256; v++) {
+        if (usedInHub[v] === 0) continue;
+        if (bgs.has(v)) {
+          if (usedInHub[v] > 1) return { ok: false, keepInSmooth };
+        } else if (isSmooth[v] && smoothW[v] >= 350) {
+          keepInSmooth[v] = 1;
+          needShadows += usedInHub[v];
+        } else {
+          needShadows += (usedInHub[v] - 1);
+        }
+      }
+      return { ok: needShadows <= freeSlots, keepInSmooth };
+    };
+
+    let usage = computeUsage(hubSpecs);
+    while (!usage.ok && hubSpecs.length > 0) {
+      let dropped = false;
+      for (let i = hubSpecs.length - 1; i >= 0; i--) {
+        if (hubSpecs[i].neg && hubSpecs[i].pos) {
+          hubSpecs[i].neg = null;
+          dropped = true;
+          break;
+        }
+      }
+      if (!dropped) hubSpecs.pop();
+      if (hubSpecs.length === 0) return null;
+      usage = computeUsage(hubSpecs);
+    }
+    if (!usage.ok) return null;
+
+    const { keepInSmooth } = usage;
+    const plte: number[] = [];
+    const prim = new Int16Array(256).fill(-1);
+    const hubSlots: { bg: number; bgSlot: number; posSlots: { v: number; slot: number }[]; negSlots: { v: number; slot: number }[] }[] = [];
+
+    const emitSlot = (v: number, isPrim = false): number => {
+      const s = plte.length;
+      plte.push(v);
+      if (isPrim || prim[v] < 0) prim[v] = s;
+      return s;
+    };
+
+    const movedDirect = new Uint8Array(256);
+    const hubByBg = new Map<number, HubSpec>();
+    for (const hs of hubSpecs) {
+      hubByBg.set(hs.bg, hs);
+      if (!preserveBgSmooth) movedDirect[hs.bg] = 1;
+      if (hs.pos) for (let k = 1; k < hs.pos.length; k++) if (!keepInSmooth[hs.pos[k]]) movedDirect[hs.pos[k]] = 1;
+      if (hs.neg) for (let k = 1; k < hs.neg.length; k++) if (!keepInSmooth[hs.neg[k]]) movedDirect[hs.neg[k]] = 1;
+    }
+
+    if (preserveBgSmooth) {
+      for (let v = 0; v < 256; v++) {
+        if (hist[v] === 0) continue;
+        const hs = hubByBg.get(v);
+        if (hs) {
+          const posSlots: { v: number; slot: number }[] = [];
+          const negSlots: { v: number; slot: number }[] = [];
+          if (hs.neg) {
+            for (let k = hs.neg.length - 1; k >= 1; k--) {
+              negSlots.push({ v: hs.neg[k], slot: emitSlot(hs.neg[k], !keepInSmooth[hs.neg[k]]) });
+            }
+          }
+          const bgSlot = emitSlot(hs.bg, true);
+          if (hs.pos) {
+            for (let k = 1; k < hs.pos.length; k++) {
+              posSlots.push({ v: hs.pos[k], slot: emitSlot(hs.pos[k], !keepInSmooth[hs.pos[k]]) });
+            }
+          }
+          hubSlots.push({ bg: hs.bg, bgSlot, posSlots, negSlots });
+        } else if (!movedDirect[v]) {
+          emitSlot(v, true);
+        }
+      }
+    } else {
+      for (const hs of hubSpecs) {
+        const posSlots: { v: number; slot: number }[] = [];
+        const negSlots: { v: number; slot: number }[] = [];
+        if (hs.neg) {
+          for (let k = hs.neg.length - 1; k >= 1; k--) {
+            negSlots.push({ v: hs.neg[k], slot: emitSlot(hs.neg[k], false) });
+          }
+        }
+        const bgSlot = emitSlot(hs.bg, true);
+        if (hs.pos) {
+          for (let k = 1; k < hs.pos.length; k++) {
+            posSlots.push({ v: hs.pos[k], slot: emitSlot(hs.pos[k], false) });
+          }
+        }
+        hubSlots.push({ bg: hs.bg, bgSlot, posSlots, negSlots });
+      }
+      for (let v = 0; v < 256; v++) {
+        if (hist[v] === 0) continue;
+        if (!movedDirect[v]) emitSlot(v, true);
+      }
+    }
+
+    if (plte.length > 256) return null;
+    const plteKey = plte.join(',');
+    if (seenPlteKey.has(plteKey)) return null;
+    seenPlteKey.add(plteKey);
+
+    const slotsOf: number[][] = Array.from({ length: 256 }, () => []);
+    for (let s = 0; s < plte.length; s++) slotsOf[plte[s]].push(s);
+    const isDuplicated = new Uint8Array(256);
+    for (let v = 0; v < 256; v++) if (slotsOf[v].length > 1) isDuplicated[v] = 1;
+
+    const hubMap = hubSlots.map((hs) => {
+      const m = new Int16Array(256).fill(-1);
+      m[hs.bg] = hs.bgSlot;
+      for (const e of hs.posSlots) m[e.v] = e.slot;
+      for (const e of hs.negSlots) m[e.v] = e.slot;
+      return m;
+    });
+
+    const owner = new Int8Array(n).fill(-1);
+    const uniqueOwnerOf = new Int8Array(256).fill(-1);
+    for (let k = 0; k < hubSlots.length; k++) {
+      uniqueOwnerOf[hubSlots[k].bg] = k;
+      for (const e of [...hubSlots[k].posSlots, ...hubSlots[k].negSlots]) {
+        if (!isDuplicated[e.v]) uniqueOwnerOf[e.v] = k;
+      }
+    }
+    for (let i = 0; i < n; i++) {
+      const uo = uniqueOwnerOf[g[i]];
+      if (uo >= 0) owner[i] = uo;
+    }
+
+    for (let pass = 0; pass < 5; pass++) {
+      const nxt = owner.slice();
+      for (let y = 0; y < height; y++) {
+        const ro = y * width;
+        for (let x = 0; x < width; x++) {
+          const i = ro + x;
+          if (nxt[i] >= 0) continue;
+          const v = g[i];
+          if (!isDuplicated[v]) continue;
+          if (keepInSmooth[v]) {
+            let smNbr = 0;
+            if (x > 0) { const d = Math.abs(g[i - 1] - v); if (d === 1 || d === 2) smNbr++; }
+            if (x + 1 < width) { const d = Math.abs(g[i + 1] - v); if (d === 1 || d === 2) smNbr++; }
+            if (y > 0) { const d = Math.abs(g[i - width] - v); if (d === 1 || d === 2) smNbr++; }
+            if (y + 1 < height) { const d = Math.abs(g[i + width] - v); if (d === 1 || d === 2) smNbr++; }
+            if (smNbr >= 2) continue;
+          }
+          let chosen = -1;
+          if (x > 0 && owner[i - 1] >= 0 && hubMap[owner[i - 1]][v] >= 0) chosen = owner[i - 1];
+          else if (y > 0 && owner[i - width] >= 0 && hubMap[owner[i - width]][v] >= 0) chosen = owner[i - width];
+          else if (x + 1 < width && owner[i + 1] >= 0 && hubMap[owner[i + 1]][v] >= 0) chosen = owner[i + 1];
+          else if (y + 1 < height && owner[i + width] >= 0 && hubMap[owner[i + width]][v] >= 0) chosen = owner[i + width];
+          if (chosen >= 0) nxt[i] = chosen;
+        }
+      }
+      owner.set(nxt);
+    }
+
+    const samples = new Uint8Array(n);
+    for (let i = 0; i < n; i++) {
+      const v = g[i];
+      const o = owner[i];
+      samples[i] = (o >= 0 && hubMap[o][v] >= 0) ? hubMap[o][v] : prim[v];
+    }
+
+    // 2-pass 2D ICM refinement strictly on duplicated non-hub pixels
+    for (let pass = 0; pass < 2; pass++) {
+      for (let y = 0; y < height; y++) {
+        const ro = y * width;
+        for (let x = 0; x < width; x++) {
+          const i = ro + x;
+          const v = g[i];
+          if (!isDuplicated[v]) continue;
+          const cands = slotsOf[v];
+          let bestS = samples[i];
+          let bestCost = 1e9;
+          const hasL = x > 0;
+          const hasR = x + 1 < width;
+          const hasU = y > 0;
+          const hasD = y + 1 < height;
+          const sL = hasL ? samples[i - 1] : 0;
+          const sR = hasR ? samples[i + 1] : 0;
+          const sU = hasU ? samples[i - width] : 0;
+          const sD = hasD ? samples[i + width] : 0;
+          for (let ci = 0; ci < cands.length; ci++) {
+            const s = cands[ci];
+            let cost = 0;
+            if (hasL) cost += Math.min(Math.abs(s - sL), 12) * 3;
+            if (hasU) cost += Math.min(Math.abs(s - sU), 12) * 3;
+            if (hasR) cost += Math.min(Math.abs(s - sR), 12) * 2;
+            if (hasD) cost += Math.min(Math.abs(s - sD), 12) * 2;
+            if (cost < bestCost) { bestCost = cost; bestS = s; }
+          }
+          samples[i] = bestS;
+        }
+      }
+    }
+
+    // Fail-closed lossless pixel invariant check
+    for (let i = 0; i < n; i++) {
+      if (plte[samples[i]] !== g[i]) return null;
+    }
+
+    const plteBytes = new Uint8Array(plte.length * 3);
+    for (let i = 0; i < plte.length; i++) {
+      plteBytes[i * 3] = plte[i];
+      plteBytes[i * 3 + 1] = plte[i];
+      plteBytes[i * 3 + 2] = plte[i];
+    }
+
+    return {
+      id: nextIdRef.id++,
+      colourType: 3,
+      bpp: 1,
+      samples,
+      plte: plteBytes,
+      trns: null,
+      modes: [0, 1, 2, 4],
+      shadowMeta: { prim, g },
+    };
+  };
+
+  const results: FormSpec[] = [];
+  const pushValid = (f: FormSpec | null) => { if (f) results.push(f); };
+
+  // Candidate 1 & 2: Single top hub inserted smoothly into ascending greyscale (single-ramp + dual-ramp)
+  const h0 = selectedHubs[0];
+  const r0 = h0.r1 ? h0.r1.pts : (h0.crispNoR2 ? h0.crispNoR2.pts : null);
+  if (r0) {
+    const wAbove = h0.bg < 255 ? W[h0.bg * 256 + (h0.bg + 1)] : 0;
+    const wBelow = h0.bg > 0 ? W[h0.bg * 256 + (h0.bg - 1)] : 0;
+    const spec: HubSpec = wAbove <= wBelow
+      ? { bg: h0.bg, pos: r0, neg: null }
+      : { bg: h0.bg, pos: null, neg: r0 };
+    pushValid(buildFromHubSpecs([spec], true));
+  }
+  if (h0.r1 && (h0.r2 || h0.crispNoR2)) {
+    const negPts = h0.r2 ? h0.r2.pts : h0.crispNoR2!.pts;
+    pushValid(buildFromHubSpecs([{ bg: h0.bg, pos: h0.r1.pts, neg: negPts }], true));
+  }
+
+  // Candidate 3 & 4: Multi-Hub Sign-Aligned Dual-Ramp (grouped front + preserve-smooth)
+  const h0PosFg = h0.r1 ? h0.r1.fg : (h0.crispNoR2 ? h0.crispNoR2.pts[1] : -1);
+  const h0NegFg = h0.r2 ? h0.r2.fg : (h0.crispNoR2 ? h0.crispNoR2.pts[1] : -1);
+  const multiSpecs: HubSpec[] = selectedHubs.map((h, idx) => {
+    if (h.r1) {
+      let pos = h.r1.pts;
+      let neg = h.r2 ? h.r2.pts : (h.crispNoR2 ? h.crispNoR2.pts : null);
+      if (idx > 0 && neg) {
+        const pFg = pos[pos.length - 1];
+        const nFg = neg[neg.length - 1];
+        const swapScore =
+          (Math.abs(nFg - h0PosFg) <= 8 ? 2 : 0) +
+          (h0NegFg >= 0 && Math.abs(pFg - h0NegFg) <= 8 ? 2 : 0) -
+          (Math.abs(pFg - h0PosFg) <= 8 ? 2 : 0) -
+          (h0NegFg >= 0 && Math.abs(nFg - h0NegFg) <= 8 ? 2 : 0);
+        if (swapScore > 0) {
+          const tmp = pos;
+          pos = neg;
+          neg = tmp;
+        }
+      }
+      return { bg: h.bg, pos, neg };
+    }
+    return { bg: h.bg, pos: h.crispNoR2!.pts, neg: null };
+  });
+  pushValid(buildFromHubSpecs(multiSpecs, false));
+  pushValid(buildFromHubSpecs(multiSpecs, true));
+
+  return results;
 }
 
 function buildForms(rgba: Uint8Array, width: number, height: number): FormSpec[] {
@@ -159,9 +621,9 @@ function buildForms(rgba: Uint8Array, width: number, height: number): FormSpec[]
   }
 
   const forms: FormSpec[] = [];
-  let nextId = 0;
+  const nextIdRef = { id: 0 };
 
-  if (!over256 && cols.length > 0) {
+  if (!over256 && cols.length > 0 && !(grey && opaque)) {
     const origIdx = new Uint8Array(n);
     for (let i = 0; i < n; i++) origIdx[i] = map.get(u32[i])!;
 
@@ -180,7 +642,7 @@ function buildForms(rgba: Uint8Array, width: number, height: number): FormSpec[]
       const trns = trnsLen === 0 ? null : Uint8Array.from({ length: trnsLen }, (_, p) => cols[order[p]].a);
       const samples = new Uint8Array(n);
       for (let i = 0; i < n; i++) samples[i] = inv[origIdx[i]];
-      return { id: nextId++, colourType: 3, bpp: 1, samples, plte, trns, modes };
+      return { id: nextIdRef.id++, colourType: 3, bpp: 1, samples, plte, trns, modes, shadowMeta: null };
     };
 
     const freqOrder = Array.from({ length: cols.length }, (_, i) => i).sort((ia, ib) => {
@@ -190,7 +652,7 @@ function buildForms(rgba: Uint8Array, width: number, height: number): FormSpec[]
       if (tx === 0 && x.a !== y.a) return x.a - y.a;
       return y.count - x.count || x.word - y.word;
     });
-    forms.push(makePalForm(freqOrder, [0, 1, 2, 7]));
+    forms.push(makePalForm(freqOrder, [0, 1, 2]));
 
     const lumOrder = Array.from({ length: cols.length }, (_, i) => i).sort((ia, ib) => {
       const x = cols[ia], y = cols[ib];
@@ -201,7 +663,7 @@ function buildForms(rgba: Uint8Array, width: number, height: number): FormSpec[]
       const ly = 299 * y.r + 587 * y.g + 114 * y.b;
       return lx - ly || x.word - y.word;
     });
-    forms.push(makePalForm(lumOrder, [0, 1, 2, 4, 5, 7]));
+    forms.push(makePalForm(lumOrder, [0, 1, 2, 4]));
 
     const wWork = new Uint8Array(wasm.memory.buffer, wasm.get_work_ptr(), n);
     wWork.set(origIdx);
@@ -215,7 +677,7 @@ function buildForms(rgba: Uint8Array, width: number, height: number): FormSpec[]
     wasm.compute_tsp_palette_order(width, height, cols.length);
     const wOut = new Uint8Array(wasm.memory.buffer, wasm.get_out_ptr(), cols.length);
     const tspOrder = Array.from(wOut);
-    forms.push(makePalForm(tspOrder, [0, 1, 2, 4, 5, 6, 7]));
+    forms.push(makePalForm(tspOrder, [0, 1, 2, 4]));
   }
 
   let tKey = -1;
@@ -244,14 +706,18 @@ function buildForms(rgba: Uint8Array, width: number, height: number): FormSpec[]
       const samples = new Uint8Array(n);
       for (let i = 0; i < n; i++) samples[i] = rgba[i * 4];
       const trns = tKey !== -1 ? Uint8Array.of(0, tKey) : null;
-      forms.push({ id: nextId++, colourType: 0, bpp: 1, samples, plte: null, trns, modes: [0, 1, 2, 3, 4, 5, 6, 7] });
+      forms.push({ id: nextIdRef.id++, colourType: 0, bpp: 1, samples, plte: null, trns, modes: [0, 1, 2, 4], shadowMeta: null });
+      if (opaque && !over256) {
+        const shadowForms = buildGreyShadowPlteForms(samples, width, height, nextIdRef);
+        for (const sf of shadowForms) forms.push(sf);
+      }
     } else {
       const samples = new Uint8Array(n * 2);
       for (let i = 0; i < n; i++) {
         samples[i * 2] = rgba[i * 4];
         samples[i * 2 + 1] = rgba[i * 4 + 3];
       }
-      forms.push({ id: nextId++, colourType: 4, bpp: 2, samples, plte: null, trns: null, modes: [0, 1, 2, 3, 4, 5, 6, 7] });
+      forms.push({ id: nextIdRef.id++, colourType: 4, bpp: 2, samples, plte: null, trns: null, modes: [0, 1, 2, 4], shadowMeta: null });
     }
   } else if (over256) {
     if (opaque || tKey !== -1) {
@@ -262,9 +728,9 @@ function buildForms(rgba: Uint8Array, width: number, height: number): FormSpec[]
         samples[s + 2] = rgba[d + 2];
       }
       const trns = tKey !== -1 ? Uint8Array.of(0, (tKey >>> 16) & 0xff, 0, (tKey >>> 8) & 0xff, 0, tKey & 0xff) : null;
-      forms.push({ id: nextId++, colourType: 2, bpp: 3, samples, plte: null, trns, modes: [0, 1, 2, 3, 4, 5, 6, 7] });
+      forms.push({ id: nextIdRef.id++, colourType: 2, bpp: 3, samples, plte: null, trns, modes: [0, 1, 2, 4], shadowMeta: null });
     } else {
-      forms.push({ id: nextId++, colourType: 6, bpp: 4, samples: rgba, plte: null, trns: null, modes: [0, 1, 2, 3, 4, 5, 6, 7] });
+      forms.push({ id: nextIdRef.id++, colourType: 6, bpp: 4, samples: rgba, plte: null, trns: null, modes: [0, 1, 2, 4], shadowMeta: null });
     }
   }
 
@@ -296,11 +762,45 @@ function filterRowInto(ft: number, cur: Uint8Array, prev: Uint8Array | null, bpp
   }
 }
 
-function coarseBandPass(samples: Uint8Array, rawIn: Uint8Array, width: number, height: number, bpp: number, useFiltered: boolean, effortScale: number): Uint8Array {
+// Reverts Filter-0 rows of a Shadow-PLTE form to primary greyscale indices and re-filters all rows
+// so subsequent row predictors (Up/Average/Paeth) remain 100% lossless!
+function applyShadowF0Revert(form: FormSpec, rawIn: Uint8Array, width: number, height: number): Uint8Array | null {
+  const sm = form.shadowMeta;
+  if (!sm) return null;
+  const rb = width + 1;
+  let anyF0 = false;
+  for (let y = 0; y < height; y++) {
+    if (rawIn[y * rb] === 0) { anyF0 = true; break; }
+  }
+  if (!anyF0) return null;
+  const adj = form.samples.slice();
+  const { prim, g } = sm;
+  for (let y = 0; y < height; y++) {
+    if (rawIn[y * rb] === 0) {
+      const ro = y * width;
+      for (let x = 0; x < width; x++) adj[ro + x] = prim[g[ro + x]];
+    }
+  }
+  const out = new Uint8Array(height * rb);
+  for (let y = 0; y < height; y++) {
+    const ft = rawIn[y * rb];
+    out[y * rb] = ft;
+    filterRowInto(
+      ft,
+      adj.subarray(y * width, (y + 1) * width),
+      y > 0 ? adj.subarray((y - 1) * width, y * width) : null,
+      1,
+      out.subarray(y * rb + 1, (y + 1) * rb),
+    );
+  }
+  return out;
+}
+
+function coarseBandPass(samples: Uint8Array, rawIn: Uint8Array, width: number, height: number, bpp: number, useFiltered: boolean, _effortScale: number): Uint8Array {
   const raw = rawIn.slice();
   const stride = width * bpp;
   const rb = stride + 1;
-  const bands = (bpp === 3 && effortScale === 0) ? [60, 20, 4] : [60, 20];
+  const bands = [60, 20];
   const lvl = bpp === 3 ? 4 : 3;
   const strategy = useFiltered ? constants.Z_FILTERED : constants.Z_DEFAULT_STRATEGY;
   const dictCap = bpp === 3 ? 24576 : 32768;
@@ -345,7 +845,7 @@ function pngOverheadBytes(form: FormSpec): number {
   return 8 + 25 + 12 + 12 + (form.plte ? 12 + form.plte.length : 0) + (form.trns ? 12 + form.trns.length : 0);
 }
 
-function compressOptimalPng(rgba: Uint8Array, width: number, height: number, cumRawRef: { bytes: number }): Uint8Array {
+function compressOptimalPng(rgba: Uint8Array, width: number, height: number, cumRef: { raw: number; work: number }): Uint8Array {
   const forms = buildForms(rgba, width, height);
 
   interface ScreenedCand {
@@ -363,7 +863,6 @@ function compressOptimalPng(rgba: Uint8Array, width: number, height: number, cum
     wWork.set(form.samples);
 
     for (const mode of form.modes) {
-      if (mode === 3 || mode === 5 || mode === 6) continue;
       const rawLen = wasm.filter_samples_mode(width, height, form.bpp, mode);
       const rawCopy = new Uint8Array(wasm.memory.buffer, wasm.get_out_ptr(), rawLen).slice();
       const estIdat = deflateSync(rawCopy, { level: 3, memLevel: 8 }).byteLength;
@@ -373,22 +872,34 @@ function compressOptimalPng(rgba: Uint8Array, width: number, height: number, cum
 
   screened.sort((a, b) => a.estTotal - b.estTotal);
 
+  // Run adaptive mode 7 ONLY on top 2 distinct forms (primary winner + best alternate colourType/Shadow-PLTE)
+  const m7Forms: FormSpec[] = [screened[0].form];
+  const altFormCand = screened.find(
+    (s) => s.form.id !== m7Forms[0].id && (s.form.colourType !== m7Forms[0].colourType || (s.form.shadowMeta !== null) !== (m7Forms[0].shadowMeta !== null)),
+  );
+  if (altFormCand) m7Forms.push(altFormCand.form);
+  for (const form of m7Forms) {
+    const overhead = pngOverheadBytes(form);
+    const wWork = new Uint8Array(wasm.memory.buffer, wasm.get_work_ptr(), form.samples.length);
+    wWork.set(form.samples);
+    const rawLen = wasm.filter_samples_mode(width, height, form.bpp, 7);
+    const rawCopy = new Uint8Array(wasm.memory.buffer, wasm.get_out_ptr(), rawLen).slice();
+    const estIdat = deflateSync(rawCopy, { level: 3, memLevel: 8 }).byteLength;
+    screened.push({ form, mode: 7, raw: rawCopy, estTotal: overhead + estIdat });
+  }
+
+  screened.sort((a, b) => a.estTotal - b.estTotal);
+
   const preFinalists: ScreenedCand[] = [];
-  for (const s of screened) {
-    if (preFinalists.length < 3) {
-      preFinalists.push(s);
-    } else if (!preFinalists.some((x) => x.mode >= 5) && s.mode >= 5) {
-      preFinalists.push(s);
-      break;
-    }
-  }
-  const m0Top = screened.find((s) => s.mode === 0);
-  if (m0Top && !preFinalists.includes(m0Top)) preFinalists.push(m0Top);
+  const addPre = (c: ScreenedCand | undefined) => {
+    if (c && !preFinalists.includes(c)) preFinalists.push(c);
+  };
+  for (let i = 0; i < Math.min(2, screened.length); i++) addPre(screened[i]);
+  addPre(screened.find((s) => s.mode === 0));
+  addPre(screened.find((s) => s.mode === 7));
   const topCt = preFinalists[0].form.colourType;
-  const bestAlt = screened.find((s) => s.form.colourType !== topCt);
-  if (bestAlt && !preFinalists.includes(bestAlt)) {
-    preFinalists.push(bestAlt);
-  }
+  addPre(screened.find((s) => s.form.colourType !== topCt));
+  addPre(screened.find((s) => s.form.shadowMeta !== null));
 
   interface RankedCand {
     form: FormSpec;
@@ -399,19 +910,21 @@ function compressOptimalPng(rgba: Uint8Array, width: number, height: number, cum
   }
 
   const ranked: RankedCand[] = [];
-  const evalFast = (form: FormSpec, tag: string, raw: Uint8Array) => {
+  const evalFast = (form: FormSpec, tag: string, raw: Uint8Array): RankedCand => {
     const overhead = pngOverheadBytes(form);
-    const zDef = deflateSync(raw, { level: 6, memLevel: 8, strategy: constants.Z_DEFAULT_STRATEGY });
+    const zDef = deflateSync(raw, { level: 5, memLevel: 8, strategy: constants.Z_DEFAULT_STRATEGY });
     let bestLen = zDef.byteLength;
     let useFiltered = false;
-    if (form.bpp === 3) {
-      const zFilt = deflateSync(raw, { level: 6, memLevel: 8, strategy: constants.Z_FILTERED });
-      if (zFilt.byteLength < zDef.byteLength * 0.985) {
+    if (form.bpp >= 3 && zDef.byteLength >= 70000) {
+      const zFilt = deflateSync(raw, { level: 5, memLevel: 8, strategy: constants.Z_FILTERED });
+      if (zFilt.byteLength < zDef.byteLength * 0.992) {
         bestLen = zFilt.byteLength;
         useFiltered = true;
       }
     }
-    ranked.push({ form, tag, raw, scoreBytes: overhead + bestLen, useFiltered });
+    const cand = { form, tag, raw, scoreBytes: overhead + bestLen, useFiltered };
+    ranked.push(cand);
+    return cand;
   };
 
   for (const pf of preFinalists) {
@@ -420,26 +933,117 @@ function compressOptimalPng(rgba: Uint8Array, width: number, height: number, cum
 
   ranked.sort((a, b) => a.scoreBytes - b.scoreBytes);
   const topSeed = ranked[0];
-  const projectedCum = cumRawRef.bytes + topSeed.raw.length;
-  const effortScale = projectedCum > 22_000_000 ? 2 : projectedCum > 17_000_000 ? 1 : 0;
+  const imgWork = topSeed.raw.length + topSeed.scoreBytes * 16;
+  const projectedRaw = cumRef.raw + topSeed.raw.length;
+  const projectedWork = cumRef.work + imgWork;
+  let effortScale = (projectedRaw > 19_000_000 || projectedWork > 31_500_000)
+    ? 2
+    : (projectedRaw > 16_800_000 || projectedWork > 26_500_000)
+      ? 1
+      : 0;
+  // High-entropy mega-images (> 200KB compressed) get capped at effortScale >= 1 so dense noisy blind sets stay well below 60s!
+  if (topSeed.scoreBytes > 200_000 && effortScale < 1) {
+    effortScale = 1;
+  }
 
-  if (!(topSeed.form.colourType === 3 && topSeed.scoreBytes < 20000)) {
-    const coarseRaw = coarseBandPass(topSeed.form.samples, topSeed.raw, width, height, topSeed.form.bpp, topSeed.useFiltered, effortScale);
-    evalFast(topSeed.form, `${topSeed.tag}_cb`, coarseRaw);
-    ranked.sort((a, b) => a.scoreBytes - b.scoreBytes);
-    const fineSeed = ranked[0];
-    if (effortScale < 2) {
-      new Uint8Array(wasm.memory.buffer, wasm.get_work_ptr(), fineSeed.form.samples.length).set(fineSeed.form.samples);
+  const refinedPool: RankedCand[] = [topSeed];
+
+  const refineCandidate = (seed: RankedCand, allowDual: boolean) => {
+    const form = seed.form;
+    const bpp = form.bpp;
+    const isTinyPal = form.colourType === 3 && form.shadowMeta === null && seed.scoreBytes < 20000;
+
+    // Path A: Native WASM Dual-Model (min(LZ77, Basin-1 LitRLE)) multi-scale band optimizer
+    let dualBest: RankedCand | null = null;
+    if (allowDual) {
+      new Uint8Array(wasm.memory.buffer, wasm.get_work_ptr(), form.samples.length).set(form.samples);
+      new Uint8Array(wasm.memory.buffer, wasm.get_in_ptr(), seed.raw.length).set(seed.raw);
+      const dLen = wasm.optimize_band_filters_dual(width, height, bpp, effortScale);
+      const dRaw = new Uint8Array(wasm.memory.buffer, wasm.get_out_ptr(), dLen).slice();
+      dualBest = evalFast(form, `${seed.tag}_dual`, dRaw);
+      refinedPool.push(dualBest);
+
+      const dRev = applyShadowF0Revert(form, dRaw, width, height);
+      if (dRev) {
+        const dRevCand = evalFast(form, `${seed.tag}_dual_f0r`, dRev);
+        refinedPool.push(dRevCand);
+        if (dRevCand.scoreBytes < dualBest.scoreBytes) dualBest = dRevCand;
+      }
+    }
+
+    // Path B: Zlib context coarseBandPass + WASM polish_raw_filters (skipped on effortScale >= 2, mega-photos, or tiny palettes)
+    if (!isTinyPal && effortScale < 2 && seed.scoreBytes <= 200_000) {
+      let cbBest = seed;
+      // Skip redundant Zlib coarseBandPass if dual already slashed > 1.5% off seed
+      if (!dualBest || dualBest.scoreBytes >= seed.scoreBytes * 0.985) {
+        const cbRaw = coarseBandPass(form.samples, seed.raw, width, height, bpp, seed.useFiltered, effortScale);
+        cbBest = evalFast(form, `${seed.tag}_cb`, cbRaw);
+        refinedPool.push(cbBest);
+
+        const cbRev = applyShadowF0Revert(form, cbRaw, width, height);
+        if (cbRev) {
+          const cbRevCand = evalFast(form, `${seed.tag}_cb_f0r`, cbRev);
+          refinedPool.push(cbRevCand);
+          if (cbRevCand.scoreBytes < cbBest.scoreBytes) cbBest = cbRevCand;
+        }
+      }
+
+      let fineSeed = cbBest.scoreBytes < seed.scoreBytes ? cbBest : seed;
+      if (dualBest && dualBest.scoreBytes < fineSeed.scoreBytes) fineSeed = dualBest;
+      new Uint8Array(wasm.memory.buffer, wasm.get_work_ptr(), form.samples.length).set(form.samples);
       new Uint8Array(wasm.memory.buffer, wasm.get_in_ptr(), fineSeed.raw.length).set(fineSeed.raw);
-      const polLen = wasm.polish_raw_filters(width, height, fineSeed.form.bpp);
+      const polLen = wasm.polish_raw_filters(width, height, bpp);
       const polRaw = new Uint8Array(wasm.memory.buffer, wasm.get_out_ptr(), polLen).slice();
-      evalFast(fineSeed.form, `${fineSeed.tag}_pol`, polRaw);
+      const polCand = evalFast(form, `${fineSeed.tag}_pol`, polRaw);
+      refinedPool.push(polCand);
+
+      const polRev = applyShadowF0Revert(form, polRaw, width, height);
+      if (polRev) refinedPool.push(evalFast(form, `${fineSeed.tag}_pol_f0r`, polRev));
+    }
+  };
+
+  refineCandidate(topSeed, true);
+
+  // If a runner-up of a distinct form (e.g. Shadow-PLTE vs Type 0) is within 2.5%, refine it too!
+  const altRunner = ranked.find(
+    (c) =>
+      c.form.id !== topSeed.form.id &&
+      (c.form.colourType !== topSeed.form.colourType || (c.form.shadowMeta !== null) !== (topSeed.form.shadowMeta !== null)) &&
+      c.scoreBytes <= topSeed.scoreBytes * 1.025,
+  );
+  if (altRunner && effortScale < 2) {
+    refinedPool.push(altRunner);
+    refineCandidate(altRunner, altRunner.form.bpp === 1);
+  }
+
+  // Finalist ranking with fast zlib level-7 (+ Z_FILTERED for bpp >= 3) on top 3 distinct refined candidates!
+  refinedPool.sort((a, b) => a.scoreBytes - b.scoreBytes);
+  const evalQueue: RankedCand[] = [];
+  const addEq = (c: RankedCand | undefined) => {
+    if (c && !evalQueue.includes(c)) evalQueue.push(c);
+  };
+  for (let i = 0; i < Math.min(3, refinedPool.length); i++) addEq(refinedPool[i]);
+  addEq(refinedPool.find((c) => c.tag.includes('_dual')));
+
+  let winner = evalQueue[0];
+  if (evalQueue.length > 1) {
+    let winnerZ6 = Number.MAX_SAFE_INTEGER;
+    for (const c of evalQueue) {
+      const oh = pngOverheadBytes(c.form);
+      let bestL = deflateSync(c.raw, { level: 6, memLevel: 8, strategy: constants.Z_DEFAULT_STRATEGY }).byteLength;
+      if (c.form.bpp >= 3 && bestL >= 70000) {
+        const fL = deflateSync(c.raw, { level: 6, memLevel: 8, strategy: constants.Z_FILTERED }).byteLength;
+        if (fL < bestL) bestL = fL;
+      }
+      if (oh + bestL < winnerZ6) {
+        winnerZ6 = oh + bestL;
+        winner = c;
+      }
     }
   }
 
-  ranked.sort((a, b) => a.scoreBytes - b.scoreBytes);
-  const winner = ranked[0];
-  cumRawRef.bytes += winner.raw.length;
+  cumRef.raw += winner.raw.length;
+  cumRef.work += winner.raw.length + winner.scoreBytes * 16;
 
   const wIn = new Uint8Array(wasm.memory.buffer, wasm.get_in_ptr(), winner.raw.length);
   wIn.set(winner.raw);
@@ -457,26 +1061,22 @@ function compressOptimalPng(rgba: Uint8Array, width: number, height: number, cum
     }
   }
   if (bestIdat === null || winner.useFiltered) {
-    const z9 = new Uint8Array(deflateSync(winner.raw, {
-      level: 9,
-      memLevel: 8,
-      strategy: winner.useFiltered ? constants.Z_FILTERED : constants.Z_DEFAULT_STRATEGY,
-    }));
-    if (bestIdat === null || z9.byteLength < bestIdat.byteLength) {
-      bestIdat = z9;
-    }
+    const z9Def = new Uint8Array(deflateSync(winner.raw, { level: 9, memLevel: 8, strategy: constants.Z_DEFAULT_STRATEGY }));
+    if (bestIdat === null || z9Def.byteLength < bestIdat.byteLength) bestIdat = z9Def;
+    const z9Filt = new Uint8Array(deflateSync(winner.raw, { level: 9, memLevel: 8, strategy: constants.Z_FILTERED }));
+    if (z9Filt.byteLength < bestIdat.byteLength) bestIdat = z9Filt;
   }
   return buildPng(width, height, winner.form.colourType, winner.form.plte, winner.form.trns, bestIdat);
 }
 
 const inputDir = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const outputDir = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
-const cumRawRef = { bytes: 0 };
+const cumRef = { raw: 0, work: 0 };
 
 for (const id of readdirSync(inputDir).sort()) {
   const src = new Uint8Array(readFileSync(join(inputDir, id, 'image.png')));
   const { width, height, rgba } = decodePng(src);
-  const outPng = compressOptimalPng(rgba, width, height, cumRawRef);
+  const outPng = compressOptimalPng(rgba, width, height, cumRef);
   const dstDir = join(outputDir, id);
   mkdirSync(dstDir, { recursive: true, mode: 0o755 });
   chmodSync(dstDir, 0o755);

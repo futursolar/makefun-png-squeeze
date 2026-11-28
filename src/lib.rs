@@ -11,13 +11,15 @@ const MAX_PIXELS: usize = 1280 * 720;
 const MAX_RAW: usize = 720 * (1280 * 4 + 1); // 3,687,120
 const MAX_OUT: usize = 4 * 1024 * 1024;
 const WINDOW_SIZE: usize = 32768;
-const WINDOW_MASK: usize = WINDOW_SIZE - 1;
+const RING_SIZE: usize = 65536;
+const WINDOW_MASK: usize = RING_SIZE - 1;
 const MAX_MATCH: usize = 258;
 const MIN_MATCH: usize = 3;
 
 // Max single Zopfli block = 960,000 bytes (> 922,320 so all 1bpp 1280x720 images fit in 1 block if optimal!)
 const MAX_BLOCK: usize = 960_000;
-const MAX_SEGS_PER_POS: usize = 20;
+const MAX_SEGS_PER_POS: usize = 18;
+const MAX_BLOCKS_CAP: usize = 64;
 
 // Zero-initialized BSS buffers (0 bytes in .wasm binary!)
 static mut IN_BUF: [u8; MAX_RAW] = [0; MAX_RAW];
@@ -25,26 +27,29 @@ static mut OUT_BUF: [u8; MAX_OUT] = [0; MAX_OUT];
 static mut WORK_SAMPLES: [u8; MAX_PIXELS * 4] = [0; MAX_PIXELS * 4];
 static mut TRIAL_ROWS: [[u8; 1280 * 4 + 1]; 5] = [[0; 1280 * 4 + 1]; 5];
 
-// Hash-chain tables storing `pos + 1` (0 = empty -> pure BSS!)
+// Hash-chain & BT4 Binary-Tree tables storing `pos + 1` (0 = empty -> pure BSS!)
+// 65536-slot ring prevents ANY slot aliasing for d <= 32768!
 static mut HEAD: [u32; 65536] = [0; 65536];
-static mut PREV: [u32; WINDOW_SIZE] = [0; WINDOW_SIZE];
+static mut PREV: [u32; RING_SIZE] = [0; RING_SIZE];
 static mut HEAD4: [u32; 65536] = [0; 65536];
-static mut PREV4: [u32; WINDOW_SIZE] = [0; WINDOW_SIZE];
-static mut SAME: [u16; WINDOW_SIZE] = [0; WINDOW_SIZE];
-static mut SAME_BPP: [u16; WINDOW_SIZE] = [0; WINDOW_SIZE];
+static mut PREV4: [u32; RING_SIZE] = [0; RING_SIZE];
+static mut BT_HEAD: [u32; 131072] = [0; 131072];
+static mut BT_CHILD: [u32; RING_SIZE * 2] = [0; RING_SIZE * 2];
+static mut SAME: [u16; RING_SIZE] = [0; RING_SIZE];
+static mut SAME_BPP: [u16; RING_SIZE] = [0; RING_SIZE];
 
-// Global token stream (for block splitting AND post-Zopfli block-merge optimization!)
+// Global token stream (for block splitting AND post-Zopfli block-merge/split optimization!)
 static mut GL_LITLEN: [u16; MAX_RAW] = [0; MAX_RAW];
 static mut GL_DIST: [u16; MAX_RAW] = [0; MAX_RAW];
 static mut GL_POS: [u32; MAX_RAW] = [0; MAX_RAW];
 
-// Per-block match plateau cache: for position rel in 0..blen, segments k in 0..MC_COUNT[rel]
-// represent contiguous length ranges (prev_end + 1)..=MC_END[base + k] sharing minimal distance MC_DIST[base + k]
+// Per-block Full-AltDC 30-dSym match cache:
+// MC_END stores `(len - 3) as u8` (0..=255 -> len 3..=258) to halve BSS RAM!
 static mut MC_COUNT: [u8; MAX_BLOCK] = [0; MAX_BLOCK];
-static mut MC_END: [u16; MAX_BLOCK * MAX_SEGS_PER_POS] = [0; MAX_BLOCK * MAX_SEGS_PER_POS];
+static mut MC_END: [u8; MAX_BLOCK * MAX_SEGS_PER_POS] = [0; MAX_BLOCK * MAX_SEGS_PER_POS];
 static mut MC_DIST: [u16; MAX_BLOCK * MAX_SEGS_PER_POS] = [0; MAX_BLOCK * MAX_SEGS_PER_POS];
 
-static mut DP_COST: [u64; MAX_BLOCK + 1] = [0; MAX_BLOCK + 1];
+static mut DP_COST: [u32; MAX_BLOCK + 1] = [0; MAX_BLOCK + 1];
 static mut DP_LEN: [u16; MAX_BLOCK + 1] = [0; MAX_BLOCK + 1];
 static mut DP_DIST: [u16; MAX_BLOCK + 1] = [0; MAX_BLOCK + 1];
 
@@ -54,6 +59,8 @@ static mut BEST_BLK_LITLEN: [u16; MAX_BLOCK] = [0; MAX_BLOCK];
 static mut BEST_BLK_DIST: [u16; MAX_BLOCK] = [0; MAX_BLOCK];
 static mut BLOCK_SCRATCH: [u8; MAX_BLOCK + 2048] = [0; MAX_BLOCK + 2048];
 static mut ADJ_MAT: [u32; 256 * 256] = [0; 256 * 256];
+static mut SPLIT_BLK_LL: [[u32; 286]; MAX_BLOCKS_CAP] = [[0; 286]; MAX_BLOCKS_CAP];
+static mut SPLIT_BLK_DD: [[u32; 30]; MAX_BLOCKS_CAP] = [[0; 30]; MAX_BLOCKS_CAP];
 
 #[no_mangle]
 pub unsafe extern "C" fn get_in_ptr() -> *mut u8 {
@@ -438,9 +445,9 @@ pub unsafe extern "C" fn filter_samples_mode(width: usize, height: usize, bpp: u
     let mut lit_freq = [4u32; 256];
     let mut len_freq = [2u32; 29];
     let mut dist_freq = [2u32; 30];
-    let mut lit_cost = [8 * 256u32; 256];
-    let mut len_cost = [7 * 256u32; 29];
-    let mut dist_cost = [5 * 256u32; 30];
+    let mut lit_cost = [8 * 64u32; 256];
+    let mut len_cost = [7 * 64u32; 29];
+    let mut dist_cost = [5 * 64u32; 30];
 
     for t in 0..5 {
         trials[t][0] = t as u8;
@@ -577,9 +584,9 @@ pub unsafe extern "C" fn filter_samples_mode(width: usize, height: usize, bpp: u
                     let ls = (LEN_SYMBOL[bl] - 257) as usize;
                     let (ds, deb) = dist_sym_only(bd);
                     score += (len_cost[ls] as u64)
-                        + (LEN_EXTRA[ls] as u64) * 256
+                        + (LEN_EXTRA[ls] as u64) * 64
                         + (dist_cost[ds] as u64)
-                        + (deb as u64) * 256;
+                        + (deb as u64) * 64;
                     x += bl;
                 } else {
                     score += lit_cost[out_raw[p] as usize] as u64;
@@ -1070,6 +1077,214 @@ fn estimate_block_bits(ll_counts: &[u32; 286], d_counts: &[u32; 30]) -> usize {
     core::cmp::min(dyn_bits, fix_bits)
 }
 
+fn polish_kraft_code_lengths(
+    ll_counts: &[u32; 286],
+    d_counts: &[u32; 30],
+    ll_lens: &mut [u8; 286],
+    d_lens: &mut [u8; 30],
+) -> DynHeaderPlan {
+    let mut best_hdr = plan_dynamic_header(ll_lens, d_lens);
+    let calc_payload = |ll: &[u8; 286], dd: &[u8; 30]| -> usize {
+        let mut bits = 0usize;
+        for s in 0..286 {
+            let c = ll_counts[s] as usize;
+            if c > 0 {
+                bits += c * (ll[s] as usize);
+            }
+        }
+        for s in 0..30 {
+            let c = d_counts[s] as usize;
+            if c > 0 {
+                bits += c * (dd[s] as usize);
+            }
+        }
+        bits
+    };
+    let mut best_pay = calc_payload(ll_lens, d_lens);
+    let mut best_tot = best_hdr.header_bits + best_pay;
+
+    // Pass 1: Bounded 0-Delta Kraft swaps among active symbols (O(1) probes per symbol -> <2ms/block!)
+    // Swapping L[a] and L[b] ALWAYS preserves exact Kraft sum == 32768!
+    let mut probes_left = 128usize;
+    for _round in 0..2 {
+        let mut improved = false;
+        let mut cands = [0u16; 286];
+        let mut nc = 0usize;
+        for s in 0..286 {
+            if ll_lens[s] > 0 && ll_counts[s] <= 12 {
+                let l = ll_lens[s];
+                let diff_prev = s > 0 && ll_lens[s - 1] > 0 && ll_lens[s - 1] != l;
+                let diff_next = s + 1 < 286 && ll_lens[s + 1] > 0 && ll_lens[s + 1] != l;
+                if diff_prev || diff_next {
+                    cands[nc] = s as u16;
+                    nc += 1;
+                }
+            }
+        }
+        for i in 0..nc {
+            if probes_left == 0 {
+                break;
+            }
+            let a = cands[i] as usize;
+            let la = ll_lens[a];
+            let ca = ll_counts[a] as i64;
+            let want1 = if a > 0 && ll_lens[a - 1] > 0 { ll_lens[a - 1] } else { 0 };
+            let want2 = if a + 1 < 286 && ll_lens[a + 1] > 0 { ll_lens[a + 1] } else { 0 };
+            // Pick only the SINGLE best swap partner b (min pay_delta with neighbor RLE match!)
+            let mut best_b = usize::MAX;
+            let mut best_pd = i64::MAX;
+            for j in (i + 1)..nc {
+                let b = cands[j] as usize;
+                let lb = ll_lens[b];
+                if la == lb {
+                    continue;
+                }
+                if lb != want1 && lb != want2 {
+                    continue;
+                }
+                let cb = ll_counts[b] as i64;
+                let pay_delta = (ca - cb) * (lb as i64 - la as i64);
+                if pay_delta <= 8 && pay_delta < best_pd {
+                    best_pd = pay_delta;
+                    best_b = b;
+                }
+            }
+            if best_b < 286 {
+                let b = best_b;
+                let lb = ll_lens[b];
+                ll_lens[a] = lb;
+                ll_lens[b] = la;
+                probes_left -= 1;
+                let hdr = plan_dynamic_header(ll_lens, d_lens);
+                let new_pay = (best_pay as i64 + best_pd) as usize;
+                let new_tot = hdr.header_bits + new_pay;
+                if new_tot < best_tot {
+                    best_tot = new_tot;
+                    best_pay = new_pay;
+                    best_hdr = hdr;
+                    improved = true;
+                } else {
+                    ll_lens[a] = la;
+                    ll_lens[b] = lb;
+                }
+            }
+        }
+        // Same bounded 0-Delta swaps on distance table (<= 30 symbols)
+        for a in 0..30 {
+            if probes_left == 0 {
+                break;
+            }
+            if d_lens[a] == 0 || d_counts[a] > 12 {
+                continue;
+            }
+            let la = d_lens[a];
+            let want1 = if a > 0 && d_lens[a - 1] > 0 { d_lens[a - 1] } else { 0 };
+            let want2 = if a + 1 < 30 && d_lens[a + 1] > 0 { d_lens[a + 1] } else { 0 };
+            let mut best_b = usize::MAX;
+            let mut best_pd = i64::MAX;
+            for b in (a + 1)..30 {
+                if d_lens[b] == 0 || d_lens[b] == la || d_counts[b] > 12 {
+                    continue;
+                }
+                let lb = d_lens[b];
+                if lb != want1 && lb != want2 {
+                    continue;
+                }
+                let pay_delta = (d_counts[a] as i64 - d_counts[b] as i64) * (lb as i64 - la as i64);
+                if pay_delta <= 6 && pay_delta < best_pd {
+                    best_pd = pay_delta;
+                    best_b = b;
+                }
+            }
+            if best_b < 30 {
+                let b = best_b;
+                let lb = d_lens[b];
+                d_lens[a] = lb;
+                d_lens[b] = la;
+                probes_left -= 1;
+                let hdr = plan_dynamic_header(ll_lens, d_lens);
+                let new_pay = (best_pay as i64 + best_pd) as usize;
+                let new_tot = hdr.header_bits + new_pay;
+                if new_tot < best_tot {
+                    best_tot = new_tot;
+                    best_pay = new_pay;
+                    best_hdr = hdr;
+                    improved = true;
+                } else {
+                    d_lens[a] = la;
+                    d_lens[b] = lb;
+                }
+            }
+        }
+        if !improved {
+            break;
+        }
+    }
+
+    // Pass 2: Bounded 1-for-2 Kraft-preserving tweaks on LL (max 32 probes/block)
+    let mut p2_left = 32usize;
+    for s in 0..286 {
+        if p2_left == 0 {
+            break;
+        }
+        let ls = ll_lens[s];
+        if ls == 0 || ls >= 14 || ll_counts[s] > 8 {
+            continue;
+        }
+        let target_l = ls + 1;
+        let helps_s = (s > 0 && ll_lens[s - 1] == target_l) || (s + 1 < 286 && ll_lens[s + 1] == target_l);
+        if !helps_s {
+            continue;
+        }
+        let mut b1 = 999usize;
+        let mut b2 = 999usize;
+        let mut s1 = -1i64;
+        let mut s2 = -1i64;
+        for k in 0..286 {
+            if ll_lens[k] == ls + 2 {
+                let bonus = if (k > 0 && ll_lens[k - 1] == target_l) || (k + 1 < 286 && ll_lens[k + 1] == target_l) {
+                    4
+                } else {
+                    0
+                };
+                let sc = (ll_counts[k] as i64) + bonus;
+                if sc > s1 {
+                    s2 = s1;
+                    b2 = b1;
+                    s1 = sc;
+                    b1 = k;
+                } else if sc > s2 {
+                    s2 = sc;
+                    b2 = k;
+                }
+            }
+        }
+        if b2 < 286 {
+            let pay_delta = (ll_counts[s] as i64) - (ll_counts[b1] as i64) - (ll_counts[b2] as i64);
+            if pay_delta <= 10 {
+                ll_lens[s] = target_l;
+                ll_lens[b1] = target_l;
+                ll_lens[b2] = target_l;
+                p2_left -= 1;
+                let hdr = plan_dynamic_header(ll_lens, d_lens);
+                let new_pay = (best_pay as i64 + pay_delta) as usize;
+                let new_tot = hdr.header_bits + new_pay;
+                if new_tot < best_tot {
+                    best_tot = new_tot;
+                    best_pay = new_pay;
+                    best_hdr = hdr;
+                } else {
+                    ll_lens[s] = ls;
+                    ll_lens[b1] = ls + 2;
+                    ll_lens[b2] = ls + 2;
+                }
+            }
+        }
+    }
+
+    best_hdr
+}
+
 fn write_deflate_block(
     bw: &mut BitWriter,
     raw_slice: &[u8],
@@ -1077,6 +1292,7 @@ fn write_deflate_block(
     dists: &[u16],
     n_tok: usize,
     is_final: bool,
+    polish_kraft: bool,
 ) {
     let mut ll_counts = [0u32; 286];
     let mut d_counts = [0u32; 30];
@@ -1098,7 +1314,11 @@ fn write_deflate_block(
     let mut d_lens = [0u8; 30];
     build_limited_code_lengths(&ll_counts, 15, &mut ll_lens);
     build_limited_code_lengths(&d_counts, 15, &mut d_lens);
-    let hdr = plan_dynamic_header(&ll_lens, &d_lens);
+    let hdr = if polish_kraft {
+        polish_kraft_code_lengths(&ll_counts, &d_counts, &mut ll_lens, &mut d_lens)
+    } else {
+        plan_dynamic_header(&ll_lens, &d_lens)
+    };
 
     let mut dyn_bits = hdr.header_bits;
     let mut fix_bits = 3usize;
@@ -1265,31 +1485,42 @@ fn hash4(data: &[u8], pos: usize) -> usize {
 }
 
 #[inline(always)]
+fn hash4_17(data: &[u8], pos: usize) -> usize {
+    if pos + 3 >= data.len() {
+        return 0;
+    }
+    let v = unsafe { (data.as_ptr().add(pos) as *const u32).read_unaligned() };
+    (v.wrapping_mul(0x9e37_79b1) >> 15) as usize
+}
+
+#[inline(always)]
+fn hash6(data: &[u8], pos: usize) -> usize {
+    if pos + 5 >= data.len() {
+        return 0;
+    }
+    let v0 = unsafe { (data.as_ptr().add(pos) as *const u32).read_unaligned() };
+    let v1 = unsafe { (data.as_ptr().add(pos + 2) as *const u32).read_unaligned() };
+    ((v0.wrapping_mul(0x9e37_79b1) ^ v1.wrapping_mul(0x85eb_ca6b)) >> 16) as usize
+}
+
+#[inline(always)]
 unsafe fn reset_lz_hash() {
     let head = &mut *(&raw mut HEAD);
     let prev = &mut *(&raw mut PREV);
     let head4 = &mut *(&raw mut HEAD4);
     let prev4 = &mut *(&raw mut PREV4);
+    let bt_head = &mut *(&raw mut BT_HEAD);
+    let bt_child = &mut *(&raw mut BT_CHILD);
     let same = &mut *(&raw mut SAME);
     let same_bpp = &mut *(&raw mut SAME_BPP);
-    for x in head.iter_mut() {
-        *x = 0;
-    }
-    for x in prev.iter_mut() {
-        *x = 0;
-    }
-    for x in head4.iter_mut() {
-        *x = 0;
-    }
-    for x in prev4.iter_mut() {
-        *x = 0;
-    }
-    for x in same.iter_mut() {
-        *x = 0;
-    }
-    for x in same_bpp.iter_mut() {
-        *x = 0;
-    }
+    head.fill(0);
+    prev.fill(0);
+    head4.fill(0);
+    prev4.fill(0);
+    bt_head.fill(0);
+    bt_child.fill(0);
+    same.fill(0);
+    same_bpp.fill(0);
 }
 
 #[inline(always)]
@@ -1625,79 +1856,165 @@ unsafe fn count_gl_range(start_tok: usize, end_tok: usize, ll: &mut [u32; 286], 
     ll[256] = 1;
 }
 
-unsafe fn split_blocks_lz(n_tok: usize, raw_len: usize, max_blocks: usize, boundaries: &mut [usize; 32]) -> usize {
+unsafe fn split_blocks_lz(
+    n_tok: usize,
+    raw_len: usize,
+    max_blocks: usize,
+    boundaries: &mut [usize; MAX_BLOCKS_CAP + 1],
+) -> usize {
     let gl_pos = &*(&raw const GL_POS);
     if n_tok < 800 || max_blocks <= 1 {
         let mut out_n = 0usize;
         let mut cur = 0usize;
         boundaries[0] = 0;
-        while cur < raw_len {
+        while cur < raw_len && out_n < MAX_BLOCKS_CAP {
             let nxt = core::cmp::min(raw_len, cur + MAX_BLOCK - 2048);
             out_n += 1;
             boundaries[out_n] = nxt;
             cur = nxt;
         }
+        boundaries[out_n] = raw_len;
         return out_n;
     }
 
-    let mut tok_splits = [0usize; 32];
-    let mut done = [false; 32];
-    tok_splits[0] = 0;
-    tok_splits[1] = n_tok;
-    let mut num_blocks = 1usize;
+    // Bottom-Up Greedy Block Merging starting from fine atomic chunks (up to 64)!
+    // Solves periodic-region traps (e.g. [photo][caption][photo][caption]) that top-down bisection misses!
+    const N_ATOMS_MAX: usize = 64;
+    let target_atoms = core::cmp::min(N_ATOMS_MAX, core::cmp::max(1, n_tok / 600));
+    let mut blk_t_start = [0usize; N_ATOMS_MAX + 1];
+    let blk_ll = &mut *(&raw mut SPLIT_BLK_LL);
+    let blk_dd = &mut *(&raw mut SPLIT_BLK_DD);
+    let mut blk_cost = [0usize; N_ATOMS_MAX];
 
-    while num_blocks < max_blocks {
-        let mut best_blk = None;
-        let mut best_span = 0usize;
-        for b in 0..num_blocks {
-            if !done[b] {
-                let span = tok_splits[b + 1] - tok_splits[b];
-                if span >= 600 && span > best_span {
-                    best_span = span;
-                    best_blk = Some(b);
-                }
+    let mut nb = 0usize;
+    blk_t_start[0] = 0;
+    for k in 0..target_atoms {
+        let t0 = (n_tok * k) / target_atoms;
+        let t1 = (n_tok * (k + 1)) / target_atoms;
+        if t1 > t0 {
+            count_gl_range(t0, t1, &mut blk_ll[nb], &mut blk_dd[nb]);
+            blk_cost[nb] = estimate_block_bits(&blk_ll[nb], &blk_dd[nb]);
+            blk_t_start[nb] = t0;
+            nb += 1;
+            blk_t_start[nb] = t1;
+        }
+    }
+
+    let tok_byte = |ti: usize| -> usize {
+        if ti >= n_tok { raw_len } else { gl_pos[ti] as usize }
+    };
+
+    // Repeatedly merge the adjacent pair with the highest bit savings (caching pair gains: O(N) instead of O(N^2)!)
+    let mut comb_ll = [0u32; 286];
+    let mut comb_dd = [0u32; 30];
+    let mut pair_gain = [i64::MIN; N_ATOMS_MAX];
+    let mut pair_cost = [0usize; N_ATOMS_MAX];
+
+    let calc_pair = |i: usize,
+                     blk_t_start: &[usize; N_ATOMS_MAX + 1],
+                     blk_ll: &[[u32; 286]; MAX_BLOCKS_CAP],
+                     blk_dd: &[[u32; 30]; MAX_BLOCKS_CAP],
+                     blk_cost: &[usize; N_ATOMS_MAX],
+                     comb_ll: &mut [u32; 286],
+                     comb_dd: &mut [u32; 30]|
+     -> (i64, usize) {
+        let b_start = tok_byte(blk_t_start[i]);
+        let b_end = tok_byte(blk_t_start[i + 2]);
+        if b_end - b_start > MAX_BLOCK - 2048 {
+            return (i64::MIN, 0);
+        }
+        for s in 0..286 {
+            comb_ll[s] = blk_ll[i][s] + blk_ll[i + 1][s];
+        }
+        comb_ll[256] = 1;
+        for s in 0..30 {
+            comb_dd[s] = blk_dd[i][s] + blk_dd[i + 1][s];
+        }
+        let mc = estimate_block_bits(comb_ll, comb_dd);
+        let gain = (blk_cost[i] + blk_cost[i + 1]) as i64 - (mc as i64);
+        (gain, mc)
+    };
+
+    for i in 0..nb.saturating_sub(1) {
+        let (g, mc) = calc_pair(i, &blk_t_start, blk_ll, blk_dd, &blk_cost, &mut comb_ll, &mut comb_dd);
+        pair_gain[i] = g;
+        pair_cost[i] = mc;
+    }
+
+    while nb > 1 {
+        let mut best_i = usize::MAX;
+        let mut best_gain: i64 = i64::MIN;
+        for i in 0..(nb - 1) {
+            if pair_gain[i] > best_gain {
+                best_gain = pair_gain[i];
+                best_i = i;
             }
         }
-        let b = match best_blk {
-            Some(idx) => idx,
-            None => break,
-        };
-        let l_tok = tok_splits[b];
-        let r_tok = tok_splits[b + 1];
-        let mut ll_a = [0u32; 286];
-        let mut dd_a = [0u32; 30];
-        count_gl_range(l_tok, r_tok, &mut ll_a, &mut dd_a);
-        let unsplit_cost = estimate_block_bits(&ll_a, &dd_a);
+        if best_i == usize::MAX || best_gain == i64::MIN {
+            break;
+        }
+        if best_gain < -24 && nb <= max_blocks {
+            break;
+        }
+        for s in 0..286 {
+            blk_ll[best_i][s] += blk_ll[best_i + 1][s];
+        }
+        blk_ll[best_i][256] = 1;
+        for s in 0..30 {
+            blk_dd[best_i][s] += blk_dd[best_i + 1][s];
+        }
+        blk_cost[best_i] = pair_cost[best_i];
+        for k in (best_i + 1)..(nb - 1) {
+            blk_t_start[k] = blk_t_start[k + 1];
+            blk_ll[k] = blk_ll[k + 1];
+            blk_dd[k] = blk_dd[k + 1];
+            blk_cost[k] = blk_cost[k + 1];
+        }
+        for k in best_i..(nb - 2) {
+            pair_gain[k] = pair_gain[k + 1];
+            pair_cost[k] = pair_cost[k + 1];
+        }
+        blk_t_start[nb - 1] = blk_t_start[nb];
+        nb -= 1;
+        // Recompute ONLY the 2 affected adjacent pairs!
+        if best_i > 0 {
+            let (g, mc) = calc_pair(best_i - 1, &blk_t_start, blk_ll, blk_dd, &blk_cost, &mut comb_ll, &mut comb_dd);
+            pair_gain[best_i - 1] = g;
+            pair_cost[best_i - 1] = mc;
+        }
+        if best_i + 1 < nb {
+            let (g, mc) = calc_pair(best_i, &blk_t_start, blk_ll, blk_dd, &blk_cost, &mut comb_ll, &mut comb_dd);
+            pair_gain[best_i] = g;
+            pair_cost[best_i] = mc;
+        }
+    }
 
-        let mut best_cost = unsplit_cost;
-        let mut best_mid = 0usize;
-        let span = r_tok - l_tok;
-
-        for step in 1..=15 {
-            let m = l_tok + (span * step) / 16;
-            if m <= l_tok + 100 || m + 100 >= r_tok {
+    // Pass 2: Slide each surviving boundary left/right to pinpoint exact optimal cut!
+    for _pass in 0..2 {
+        for i in 1..nb {
+            let l_tok = blk_t_start[i - 1];
+            let cur_m = blk_t_start[i];
+            let r_tok = blk_t_start[i + 1];
+            let span_l = cur_m - l_tok;
+            let span_r = r_tok - cur_m;
+            if span_l < 160 || span_r < 160 {
                 continue;
             }
-            let mut ll1 = [0u32; 286];
-            let mut dd1 = [0u32; 30];
-            let mut ll2 = [0u32; 286];
-            let mut dd2 = [0u32; 30];
-            count_gl_range(l_tok, m, &mut ll1, &mut dd1);
-            count_gl_range(m, r_tok, &mut ll2, &mut dd2);
-            let c = estimate_block_bits(&ll1, &dd1) + estimate_block_bits(&ll2, &dd2);
-            if c < best_cost {
-                best_cost = c;
-                best_mid = m;
+            let mut best_m = cur_m;
+            let mut best_c = blk_cost[i - 1] + blk_cost[i];
+            let lo = core::cmp::max(l_tok + 100, cur_m.saturating_sub(core::cmp::max(64, span_l / 3)));
+            let hi = core::cmp::min(r_tok - 100, cur_m + core::cmp::max(64, span_r / 3));
+            if hi <= lo {
+                continue;
             }
-        }
-
-        if best_mid > 0 {
-            let win = core::cmp::max(48, span / 24);
-            let lo = core::cmp::max(l_tok + 100, best_mid.saturating_sub(win));
-            let hi = core::cmp::min(r_tok - 100, best_mid + win);
-            for k in 0..=8 {
-                let m = lo + ((hi - lo) * k) / 8;
-                if m <= l_tok + 100 || m + 100 >= r_tok {
+            for step in 0..=12 {
+                let m = lo + ((hi - lo) * step) / 12;
+                if m == cur_m {
+                    continue;
+                }
+                let bl_bytes = tok_byte(m) - tok_byte(l_tok);
+                let br_bytes = tok_byte(r_tok) - tok_byte(m);
+                if bl_bytes > MAX_BLOCK - 2048 || br_bytes > MAX_BLOCK - 2048 {
                     continue;
                 }
                 let mut ll1 = [0u32; 286];
@@ -1707,40 +2024,34 @@ unsafe fn split_blocks_lz(n_tok: usize, raw_len: usize, max_blocks: usize, bound
                 count_gl_range(l_tok, m, &mut ll1, &mut dd1);
                 count_gl_range(m, r_tok, &mut ll2, &mut dd2);
                 let c = estimate_block_bits(&ll1, &dd1) + estimate_block_bits(&ll2, &dd2);
-                if c < best_cost {
-                    best_cost = c;
-                    best_mid = m;
+                if c < best_c {
+                    best_c = c;
+                    best_m = m;
                 }
             }
-        }
-
-        if best_mid > 0 && best_cost + 48 < unsplit_cost {
-            for k in (b + 1..=num_blocks).rev() {
-                tok_splits[k + 1] = tok_splits[k];
-                done[k + 1] = done[k];
+            if best_m != cur_m {
+                blk_t_start[i] = best_m;
+                count_gl_range(l_tok, best_m, &mut blk_ll[i - 1], &mut blk_dd[i - 1]);
+                blk_cost[i - 1] = estimate_block_bits(&blk_ll[i - 1], &blk_dd[i - 1]);
+                count_gl_range(best_m, r_tok, &mut blk_ll[i], &mut blk_dd[i]);
+                blk_cost[i] = estimate_block_bits(&blk_ll[i], &blk_dd[i]);
             }
-            tok_splits[b + 1] = best_mid;
-            done[b] = false;
-            done[b + 1] = false;
-            num_blocks += 1;
-        } else {
-            done[b] = true;
         }
     }
 
     let mut out_n = 0usize;
     boundaries[0] = 0;
-    for b in 0..num_blocks {
-        let byte_end = if b + 1 == num_blocks {
+    for b in 0..nb {
+        let byte_end = if b + 1 == nb {
             raw_len
         } else {
-            gl_pos[tok_splits[b + 1]] as usize
+            gl_pos[blk_t_start[b + 1]] as usize
         };
         let mut cur_start = boundaries[out_n];
-        while byte_end - cur_start > MAX_BLOCK - 2048 && out_n + 1 < 31 {
+        while byte_end - cur_start > MAX_BLOCK - 2048 && out_n + 1 < MAX_BLOCKS_CAP {
             let target = cur_start + (MAX_BLOCK - 8192);
-            let mut lo = tok_splits[b];
-            let mut hi = tok_splits[b + 1];
+            let mut lo = blk_t_start[b];
+            let mut hi = blk_t_start[b + 1];
             while lo < hi {
                 let mid = (lo + hi) >> 1;
                 if (gl_pos[mid] as usize) < target {
@@ -1759,7 +2070,7 @@ unsafe fn split_blocks_lz(n_tok: usize, raw_len: usize, max_blocks: usize, bound
             boundaries[out_n] = safe_split;
             cur_start = safe_split;
         }
-        if byte_end > cur_start {
+        if byte_end > cur_start && out_n < MAX_BLOCKS_CAP {
             out_n += 1;
             boundaries[out_n] = byte_end;
         }
@@ -1773,280 +2084,554 @@ unsafe fn split_blocks_lz(n_tok: usize, raw_len: usize, max_blocks: usize, bound
     out_n
 }
 
-// Populate exact sorted monotonic distance plateaus with period-1 & period-bpp run skipping + 2D row stride probes!
+// Populate Full-AltDC 30-dSym match cache using BT4 Binary Tree + HC3 + Full 2D-Stride + Run-Skip!
 unsafe fn populate_block_match_cache(
     data: &[u8],
     block_start: usize,
     block_end: usize,
     bpp: usize,
     stride_plus_1: usize,
-    max_chain: usize,
+    bt_depth: usize,
+    hc3_lim: usize,
 ) {
-    let head = &*(&raw const HEAD);
-    let prev = &*(&raw const PREV);
-    let same = &*(&raw const SAME);
-    let same_bpp = &*(&raw const SAME_BPP);
+    let head = &mut *(&raw mut HEAD);
+    let prev = &mut *(&raw mut PREV);
+    let head6 = &mut *(&raw mut HEAD4);
+    let prev6 = &mut *(&raw mut PREV4);
+    let bt_head = &mut *(&raw mut BT_HEAD);
+    let bt_child = &mut *(&raw mut BT_CHILD);
+    let same = &mut *(&raw mut SAME);
+    let same_bpp = &mut *(&raw mut SAME_BPP);
     let mc_count = &mut *(&raw mut MC_COUNT);
     let mc_end = &mut *(&raw mut MC_END);
     let mc_dist = &mut *(&raw mut MC_DIST);
 
+    let data_len = data.len();
+    let mut run_stride: usize = 0;
+
     for p in block_start..block_end {
-        update_lz_hash_bpp(data, p, bpp);
+        let hpos = p & WINDOW_MASK;
         let rel = p - block_start;
         let max_l = core::cmp::min(MAX_MATCH, block_end - p);
+        let tree_max_l = core::cmp::min(MAX_MATCH, data_len - p);
+
+        if stride_plus_1 > bpp && p >= stride_plus_1 && stride_plus_1 < WINDOW_SIZE {
+            if run_stride > 0 {
+                run_stride -= 1;
+            } else if data[p - stride_plus_1] == data[p] {
+                let max_s = core::cmp::min(u16::MAX as usize, data_len - p);
+                run_stride = match_len_fast(data, p - stride_plus_1, p, max_s);
+            }
+        } else {
+            run_stride = 0;
+        }
+
+        // 1. Update SAME (period-1) and SAME_BPP (period-bpp) runs in O(1) amortized
+        let run1 = if p > 0 && same[(p - 1) & WINDOW_MASK] > 1 {
+            same[(p - 1) & WINDOW_MASK] - 1
+        } else {
+            let b0 = data[p];
+            let max_s = core::cmp::min(u16::MAX as usize, data_len - p);
+            let mut r = 1usize;
+            while r < max_s && data[p + r] == b0 {
+                r += 1;
+            }
+            r.max(1) as u16
+        };
+        same[hpos] = run1;
+
+        let run_b = if bpp <= 1 {
+            run1
+        } else if p >= bpp && same_bpp[(p - bpp) & WINDOW_MASK] > bpp as u16 {
+            same_bpp[(p - bpp) & WINDOW_MASK] - (bpp as u16)
+        } else {
+            let max_s = core::cmp::min(u16::MAX as usize, data_len - p);
+            if max_s <= bpp {
+                max_s.max(1) as u16
+            } else {
+                let mut r = bpp;
+                while r < max_s && data[p + r] == data[p + r - bpp] {
+                    r += 1;
+                }
+                r.max(1) as u16
+            }
+        };
+        same_bpp[hpos] = run_b;
+
+        let run1_u = run1 as usize;
+        let run_b_u = run_b as usize;
+
+        // O(1) Interior Run Skip: inside a long constant/pixel run (> 258 bytes),
+        // avoid polluting BT4/HC3 and avoid expensive walks while preserving anchor every 512 bytes!
+        let interior_r1 = max_l == MAX_MATCH
+            && run1_u >= MAX_MATCH + 1
+            && p > block_start
+            && data[p - 1] == data[p]
+            && (p & 511) != 0;
+
+        let interior_rb = !interior_r1
+            && bpp > 1
+            && max_l == MAX_MATCH
+            && run_b_u >= MAX_MATCH + bpp
+            && p >= block_start + bpp
+            && (p & 511) >= bpp
+            && data[p - bpp..p] == data[p..p + bpp];
+
+        if interior_r1 || interior_rb {
+            let base = rel * MAX_SEGS_PER_POS;
+            let mut nm = 0usize;
+            if interior_r1 {
+                mc_end[base + nm] = (MAX_MATCH - 3) as u8;
+                mc_dist[base + nm] = 1;
+                nm += 1;
+            } else {
+                if p > 0 && data[p - 1] == data[p] && run1_u >= MIN_MATCH {
+                    mc_end[base + nm] = (core::cmp::min(MAX_MATCH, run1_u) - 3) as u8;
+                    mc_dist[base + nm] = 1;
+                    nm += 1;
+                }
+                mc_end[base + nm] = (MAX_MATCH - 3) as u8;
+                mc_dist[base + nm] = bpp as u16;
+                nm += 1;
+            }
+            // Also check 1-row-up vertical stride (could have cheaper ds Huffman code!)
+            if stride_plus_1 > bpp && p >= stride_plus_1 && stride_plus_1 < WINDOW_SIZE {
+                let cp = p - stride_plus_1;
+                if data[cp] == data[p] && data[cp + 1] == data[p + 1] && data[cp + 2] == data[p + 2] {
+                    let l = 3 + match_len_fast(data, cp + 3, p + 3, max_l - 3);
+                    if l >= MIN_MATCH {
+                        mc_end[base + nm] = (l - 3) as u8;
+                        mc_dist[base + nm] = stride_plus_1 as u16;
+                        nm += 1;
+                    }
+                }
+            }
+            mc_count[rel] = nm as u8;
+            continue;
+        }
+
+        // Update HC3 and H6 (6-byte hash skips 4-byte prefix collisions in low-color / text streams!)
+        let h3 = hash3(data, p);
+        let prev3_p1 = head[h3];
+        prev[hpos] = prev3_p1;
+        head[h3] = (p + 1) as u32;
+
+        let prev6_p1 = if tree_max_l >= 6 {
+            let h6 = hash6(data, p);
+            let old = head6[h6];
+            prev6[hpos] = old;
+            head6[h6] = (p + 1) as u32;
+            old
+        } else {
+            0
+        };
+
         if max_l < MIN_MATCH {
+            // Still update BT4 if p+3 < data_len so next block has full tree!
+            if tree_max_l >= 4 {
+                let h4 = hash4_17(data, p);
+                let mut cur_p1 = bt_head[h4];
+                bt_head[h4] = (p + 1) as u32;
+                let mut ptr_left = hpos * 2;
+                let mut ptr_right = hpos * 2 + 1;
+                let mut len_left = 0usize;
+                let mut len_right = 0usize;
+                let mut prev_cp = p;
+                let mut steps = 0usize;
+                let mut spliced = false;
+                while cur_p1 > 0 && steps < 16 {
+                    let cp = (cur_p1 - 1) as usize;
+                    if cp >= prev_cp || p - cp >= WINDOW_SIZE {
+                        break;
+                    }
+                    prev_cp = cp;
+                    let mut l = core::cmp::min(len_left, len_right);
+                    if l < tree_max_l {
+                        l += match_len_fast(data, cp + l, p + l, tree_max_l - l);
+                    }
+                    if l == tree_max_l {
+                        bt_child[ptr_left] = bt_child[(cp & WINDOW_MASK) * 2];
+                        bt_child[ptr_right] = bt_child[(cp & WINDOW_MASK) * 2 + 1];
+                        spliced = true;
+                        break;
+                    }
+                    if data[cp + l] < data[p + l] {
+                        bt_child[ptr_left] = cur_p1;
+                        ptr_left = (cp & WINDOW_MASK) * 2 + 1;
+                        cur_p1 = bt_child[ptr_left];
+                        len_left = l;
+                    } else {
+                        bt_child[ptr_right] = cur_p1;
+                        ptr_right = (cp & WINDOW_MASK) * 2;
+                        cur_p1 = bt_child[ptr_right];
+                        len_right = l;
+                    }
+                    steps += 1;
+                }
+                if !spliced {
+                    bt_child[ptr_left] = 0;
+                    bt_child[ptr_right] = 0;
+                }
+            }
             mc_count[rel] = 0;
             continue;
         }
 
-        let mut cand_d = [0u16; 96];
-        let mut cand_l = [0u16; 96];
-        let mut n_cand = 0usize;
-
-        let mut push_cand = |d: usize, l: usize| {
-            if l >= MIN_MATCH && d >= 1 && d <= WINDOW_SIZE && n_cand < 96 {
-                cand_d[n_cand] = d as u16;
-                cand_l[n_cand] = l as u16;
-                n_cand += 1;
-            }
-        };
-
-        let run1 = same[p & WINDOW_MASK] as usize;
-        let run_b = same_bpp[p & WINDOW_MASK] as usize;
-        let mut fast_covered = 0usize;
-
-        // 1. Structural RLE (d=1), Pixel RLE (d=bpp), and Vertical Scanline (d=stride+1, 2*(stride+1))
-        if p > 0 && data[p - 1] == data[p] && run1 >= MIN_MATCH {
-            let l1 = core::cmp::min(max_l, run1);
-            push_cand(1, l1);
-            fast_covered = l1;
-        }
-        if bpp > 1 && fast_covered < max_l && p >= bpp && run_b >= MIN_MATCH {
-            let mut ok = true;
-            for k in 0..bpp {
-                if p + k < block_end && data[p + k] != data[p + k - bpp] {
-                    ok = false;
-                    break;
+        // Full-AltDC 30-dSym accumulator: best (len, dist) per distance symbol 0..30!
+        let mut best_l = [0u16; 30];
+        let mut best_d = [0u16; 30];
+        #[inline(always)]
+        fn record_ds(best_l: &mut [u16; 30], best_d: &mut [u16; 30], max_l: usize, d: usize, l: usize) {
+            let lc = core::cmp::min(l, max_l);
+            if lc >= MIN_MATCH && d >= 1 && d < WINDOW_SIZE {
+                let (ds, _) = dist_sym_only(d);
+                if (lc as u16) > best_l[ds] {
+                    best_l[ds] = lc as u16;
+                    best_d[ds] = d as u16;
                 }
             }
-            if ok {
-                let lb = core::cmp::min(max_l, run_b);
+        }
+
+        // 1. Direct tiny distances d = 1..=8 (ds = 0..5, 0..1 extra bits!) + bpp
+        let mut fast_covered = 0usize;
+        if p > 0 && data[p - 1] == data[p] && run1_u >= MIN_MATCH {
+            let l1 = core::cmp::min(max_l, run1_u);
+            record_ds(&mut best_l, &mut best_d, max_l, 1, l1);
+            fast_covered = l1;
+        }
+        if bpp > 1 && p >= bpp && p + bpp <= data_len && run_b_u >= MIN_MATCH {
+            if data[p - bpp..p] == data[p..p + bpp] {
+                let lb = core::cmp::min(max_l, run_b_u);
+                record_ds(&mut best_l, &mut best_d, max_l, bpp, lb);
                 if lb > fast_covered {
-                    push_cand(bpp, lb);
                     fast_covered = lb;
                 }
             }
         }
-        if stride_plus_1 > bpp {
-            for &vd in &[
-                stride_plus_1 - bpp,
-                stride_plus_1,
-                stride_plus_1 + bpp,
-                stride_plus_1 * 2,
-                stride_plus_1 * 3,
-                stride_plus_1 * 4,
-                stride_plus_1 * 5,
-            ] {
-                if vd > bpp && vd <= p && vd <= WINDOW_SIZE {
-                    let cp = p - vd;
-                    if data[cp] == data[p]
-                        && data[cp + 1] == data[p + 1]
-                        && data[cp + 2] == data[p + 2]
-                    {
-                        let l = 3 + match_len_fast(data, cp + 3, p + 3, max_l - 3);
-                        push_cand(vd, l);
-                    }
-                }
-            }
-        }
-
-        // 2. Dual HC3 (deep 3-byte chain across scanlines) + HASH4 (full 32KB window for 4..258 matches!)
         if fast_covered < max_l {
-            let prev4 = &*(&raw const PREV4);
-            let mut chain_best = fast_covered.max(MIN_MATCH - 1);
+            let max_short = core::cmp::min(8, p);
+            for d in 2..=max_short {
+                if d == bpp {
+                    continue;
+                }
+                let cp = p - d;
+                if data[cp] == data[p] && data[cp + 1] == data[p + 1] && data[cp + 2] == data[p + 2] {
+                    let l = 3 + match_len_fast(data, cp + 3, p + 3, max_l - 3);
+                    record_ds(&mut best_l, &mut best_d, max_l, d, l);
+                    if l > fast_covered {
+                        fast_covered = l;
+                    }
+                }
+            }
+        }
 
-            {
-                let mut cur_p1 = prev[p & WINDOW_MASK];
-                let mut steps = 0usize;
-                let mut prev_cp = p;
-                let hc3_lim = if run1 >= 8 {
-                    16usize
-                } else if bpp == 1 {
-                    56usize
+        // 2. Full 2D Vertical Scanline Stride Probes (O(1) via run_stride for 1-row-up!)
+        let mut v1_covered = fast_covered;
+        if stride_plus_1 > bpp {
+            if run_stride >= MIN_MATCH {
+                let l = core::cmp::min(max_l, run_stride);
+                record_ds(&mut best_l, &mut best_d, max_l, stride_plus_1, l);
+                if l > v1_covered {
+                    v1_covered = l;
+                }
+            }
+            if v1_covered < max_l {
+                let max_rows_up = (WINDOW_SIZE - 1) / stride_plus_1;
+                let k_lim = core::cmp::min(max_rows_up, if bpp == 1 { 25 } else { 8 });
+                for k in 2..=k_lim {
+                    let vd = stride_plus_1 * k;
+                    if vd <= p && vd < WINDOW_SIZE {
+                        let cp = p - vd;
+                        if data[cp] == data[p] && data[cp + 1] == data[p + 1] && data[cp + 2] == data[p + 2] {
+                            let l = 3 + match_len_fast(data, cp + 3, p + 3, max_l - 3);
+                            record_ds(&mut best_l, &mut best_d, max_l, vd, l);
+                            if l == max_l {
+                                break;
+                            }
+                        }
+                    }
+                }
+                for &vd in &[
+                    stride_plus_1 - bpp,
+                    stride_plus_1 + bpp,
+                    stride_plus_1 * 2 - bpp,
+                    stride_plus_1 * 2 + bpp,
+                ] {
+                    if vd > 8 && vd <= p && vd < WINDOW_SIZE {
+                        let cp = p - vd;
+                        if data[cp] == data[p] && data[cp + 1] == data[p + 1] && data[cp + 2] == data[p + 2] {
+                            let l = 3 + match_len_fast(data, cp + 3, p + 3, max_l - 3);
+                            record_ds(&mut best_l, &mut best_d, max_l, vd, l);
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. BT4 Binary Search Tree (always maintain full tree integrity except on interior_r1/interior_rb!)
+        if tree_max_l >= 4 {
+            let h4 = hash4_17(data, p);
+            let mut cur_p1 = bt_head[h4];
+            bt_head[h4] = (p + 1) as u32;
+            let mut ptr_left = hpos * 2;
+            let mut ptr_right = hpos * 2 + 1;
+            let mut len_left = 0usize;
+            let mut len_right = 0usize;
+            let mut prev_cp = p;
+            let mut steps = 0usize;
+            let mut spliced = false;
+            let eff_bt_depth = if fast_covered >= max_l {
+                12
+            } else if fast_covered >= 64 {
+                core::cmp::min(28, bt_depth)
+            } else {
+                bt_depth
+            };
+
+            while cur_p1 > 0 && steps < eff_bt_depth {
+                let cp = (cur_p1 - 1) as usize;
+                if cp >= prev_cp || p - cp >= WINDOW_SIZE {
+                    break;
+                }
+                prev_cp = cp;
+                let d = p - cp;
+                let mut l = core::cmp::min(len_left, len_right);
+                if l < tree_max_l {
+                    l += match_len_fast(data, cp + l, p + l, tree_max_l - l);
+                }
+                if l >= 4 {
+                    record_ds(&mut best_l, &mut best_d, max_l, d, l);
+                }
+                if l == tree_max_l {
+                    bt_child[ptr_left] = bt_child[(cp & WINDOW_MASK) * 2];
+                    bt_child[ptr_right] = bt_child[(cp & WINDOW_MASK) * 2 + 1];
+                    spliced = true;
+                    break;
+                }
+                if data[cp + l] < data[p + l] {
+                    bt_child[ptr_left] = cur_p1;
+                    ptr_left = (cp & WINDOW_MASK) * 2 + 1;
+                    cur_p1 = bt_child[ptr_left];
+                    len_left = l;
                 } else {
-                    40usize
-                };
-                while cur_p1 > 0 && steps < hc3_lim && chain_best < max_l {
-                    let cp = (cur_p1 - 1) as usize;
-                    if cp >= prev_cp {
-                        break;
-                    }
-                    let d = p - cp;
-                    if d >= WINDOW_SIZE {
-                        break;
-                    }
-                    prev_cp = cp;
-                    if data[cp + chain_best] == data[p + chain_best] && data[cp] == data[p] {
-                        let same0 = core::cmp::min(run1, same[cp & WINDOW_MASK] as usize);
-                        let start_l = core::cmp::min(same0, max_l);
-                        let l = if start_l < max_l {
-                            start_l + match_len_fast(data, cp + start_l, p + start_l, max_l - start_l)
-                        } else {
-                            start_l
-                        };
-                        if l > chain_best {
-                            push_cand(d, l);
-                            chain_best = l;
-                        }
-                    }
-                    cur_p1 = prev[cp & WINDOW_MASK];
-                    steps += 1;
+                    bt_child[ptr_right] = cur_p1;
+                    ptr_right = (cp & WINDOW_MASK) * 2;
+                    cur_p1 = bt_child[ptr_right];
+                    len_right = l;
                 }
+                steps += 1;
             }
-
-            // 2b. HASH4: sparse 4-byte hash reaches the full 32 KiB window even on smooth Paeth photo residuals!
-            if max_l >= 4 && chain_best < max_l {
-                let mut cur4 = prev4[p & WINDOW_MASK];
-                let mut steps4 = 0usize;
-                let mut prev_cp4 = p;
-                let walk_lim = if fast_covered >= 12 { 16 } else { max_chain };
-                let mut best4 = chain_best.max(3);
-                while cur4 > 0 && steps4 < walk_lim && best4 < max_l {
-                    let cp = (cur4 - 1) as usize;
-                    if cp >= prev_cp4 || p - cp >= WINDOW_SIZE {
-                        break;
-                    }
-                    prev_cp4 = cp;
-                    let d = p - cp;
-                    if data[cp + best4] == data[p + best4] && data[cp] == data[p] {
-                        let same0 = core::cmp::min(run1, same[cp & WINDOW_MASK] as usize);
-                        let start_l = core::cmp::min(same0, max_l);
-                        let l = if start_l < max_l {
-                            start_l + match_len_fast(data, cp + start_l, p + start_l, max_l - start_l)
-                        } else {
-                            start_l
-                        };
-                        if l > best4 {
-                            push_cand(d, l);
-                            best4 = l;
-                        }
-                    }
-                    cur4 = prev4[cp & WINDOW_MASK];
-                    steps4 += 1;
-                }
-                if best4 > chain_best {
-                    chain_best = best4;
-                }
+            if !spliced {
+                bt_child[ptr_left] = 0;
+                bt_child[ptr_right] = 0;
             }
+        }
 
-            // 3. Run-end transition jump for BOTH period-1 AND period-bpp runs!
-            let eff_run = core::cmp::max(run1, run_b);
-            if eff_run >= MIN_MATCH && eff_run < max_l && chain_best < max_l && p + eff_run < block_end {
-                let trans_off = eff_run - 2;
-                let trans_h = hash3(data, p + trans_off);
-                let mut cur_p1 = head[trans_h];
-                let mut t_steps = 0usize;
-                let mut prev_end = p + trans_off + 1;
-                while cur_p1 > 0 && t_steps < max_chain && chain_best < max_l {
-                    let end_cp = (cur_p1 - 1) as usize;
-                    if end_cp >= prev_end || end_cp < trans_off {
-                        break;
+        // 3b. H6 6-byte Hash Walk: bypasses 4-byte prefix collisions to find long glyph/UI matches across the full 32KB window!
+        if fast_covered < max_l && max_l >= 6 && prev6_p1 > 0 {
+            let mut cur_p1 = prev6_p1;
+            let mut steps = 0usize;
+            let mut prev_cp = p;
+            let lim6 = if bpp == 1 { 20 } else { 12 };
+            while cur_p1 > 0 && steps < lim6 {
+                let cp = (cur_p1 - 1) as usize;
+                if cp >= prev_cp {
+                    break;
+                }
+                let d = p - cp;
+                if d >= WINDOW_SIZE {
+                    break;
+                }
+                prev_cp = cp;
+                let (ds, _) = dist_sym_only(d);
+                let cur_ds_best = best_l[ds] as usize;
+                if cur_ds_best < max_l
+                    && data[cp] == data[p]
+                    && data[cp + 1] == data[p + 1]
+                    && data[cp + 2] == data[p + 2]
+                    && data[cp + 3] == data[p + 3]
+                    && data[cp + 4] == data[p + 4]
+                    && data[cp + 5] == data[p + 5]
+                    && (cur_ds_best < 6 || data[cp + cur_ds_best] == data[p + cur_ds_best])
+                {
+                    let l = 6 + match_len_fast(data, cp + 6, p + 6, max_l - 6);
+                    if l > cur_ds_best {
+                        best_l[ds] = l as u16;
+                        best_d[ds] = d as u16;
                     }
-                    prev_end = end_cp;
-                    let cp = end_cp - trans_off;
-                    if cp >= p {
-                        cur_p1 = prev[end_cp & WINDOW_MASK];
-                        continue;
-                    }
-                    let d = p - cp;
-                    if d >= WINDOW_SIZE {
-                        break;
-                    }
-                    let cp_run = if eff_run == run1 {
-                        same[cp & WINDOW_MASK] as usize
+                }
+                cur_p1 = prev6[cp & WINDOW_MASK];
+                steps += 1;
+            }
+        }
+
+        // 4. HC3 walk for 3-byte matches (and close matches missed by 4-byte BT4!)
+        if fast_covered < max_l {
+            let mut cur_p1 = prev3_p1;
+            let mut steps = 0usize;
+            let mut prev_cp = p;
+            let lim3 = if run1_u >= 6 {
+                core::cmp::min(12, hc3_lim)
+            } else {
+                hc3_lim
+            };
+            while cur_p1 > 0 && steps < lim3 {
+                let cp = (cur_p1 - 1) as usize;
+                if cp >= prev_cp {
+                    break;
+                }
+                let d = p - cp;
+                if d >= WINDOW_SIZE {
+                    break;
+                }
+                prev_cp = cp;
+                let (ds, _) = dist_sym_only(d);
+                let cur_ds_best = best_l[ds] as usize;
+                if cur_ds_best < max_l
+                    && data[cp] == data[p]
+                    && data[cp + 1] == data[p + 1]
+                    && data[cp + 2] == data[p + 2]
+                    && (cur_ds_best < 3 || data[cp + cur_ds_best] == data[p + cur_ds_best])
+                {
+                    let same0 = core::cmp::min(run1_u, same[cp & WINDOW_MASK] as usize);
+                    let start_l = core::cmp::min(same0.max(3), max_l);
+                    let l = if start_l < max_l {
+                        start_l + match_len_fast(data, cp + start_l, p + start_l, max_l - start_l)
                     } else {
-                        same_bpp[cp & WINDOW_MASK] as usize
+                        start_l
                     };
-                    if cp_run >= eff_run
-                        && data[cp] == data[p]
-                        && data[cp + chain_best] == data[p + chain_best]
-                    {
-                        let l = match_len_fast(data, cp, p, max_l);
-                        if l > chain_best {
-                            push_cand(d, l);
-                            chain_best = l;
-                        }
+                    if l > cur_ds_best {
+                        best_l[ds] = l as u16;
+                        best_d[ds] = d as u16;
                     }
+                }
+                cur_p1 = prev[cp & WINDOW_MASK];
+                steps += 1;
+            }
+        }
+
+        // 5. Run-end transition jump for BOTH period-1 AND period-bpp runs!
+        let eff_run = core::cmp::max(run1_u, run_b_u);
+        if fast_covered < max_l && eff_run >= MIN_MATCH && eff_run < max_l && p + eff_run < block_end {
+            let trans_off = eff_run - 2;
+            let trans_h = hash3(data, p + trans_off);
+            let mut cur_p1 = head[trans_h];
+            let mut t_steps = 0usize;
+            let mut prev_end = p + trans_off + 1;
+            let t_lim = core::cmp::min(32, bt_depth);
+            while cur_p1 > 0 && t_steps < t_lim {
+                let end_cp = (cur_p1 - 1) as usize;
+                if end_cp >= prev_end || end_cp < trans_off {
+                    break;
+                }
+                prev_end = end_cp;
+                let cp = end_cp - trans_off;
+                if cp >= p {
                     cur_p1 = prev[end_cp & WINDOW_MASK];
-                    t_steps += 1;
+                    continue;
                 }
-            }
-        }
-
-        if n_cand == 0 {
-            mc_count[rel] = 0;
-            continue;
-        }
-
-        // Insertion sort `cand` by `d` ascending (on tie, `l` descending)
-        for i in 1..n_cand {
-            let kd = cand_d[i];
-            let kl = cand_l[i];
-            let mut j = i;
-            while j > 0 && (cand_d[j - 1] > kd || (cand_d[j - 1] == kd && cand_l[j - 1] < kl)) {
-                cand_d[j] = cand_d[j - 1];
-                cand_l[j] = cand_l[j - 1];
-                j -= 1;
-            }
-            cand_d[j] = kd;
-            cand_l[j] = kl;
-        }
-
-        // Extract strictly increasing `l` envelope, merging identical distance symbols!
-        let mut merged_end = [0u16; 96];
-        let mut merged_dist = [0u16; 96];
-        let mut nm = 0usize;
-        let mut max_so_far = MIN_MATCH - 1;
-        for i in 0..n_cand {
-            let l = cand_l[i] as usize;
-            let d = cand_d[i];
-            if l > max_so_far {
-                max_so_far = l;
-                if nm > 0 {
-                    let (ds_prev, _) = dist_sym_only(merged_dist[nm - 1] as usize);
-                    let (ds_cur, _) = dist_sym_only(d as usize);
-                    if ds_prev == ds_cur {
-                        merged_end[nm - 1] = l as u16;
-                        merged_dist[nm - 1] = d;
-                        continue;
-                    }
+                let d = p - cp;
+                if d >= WINDOW_SIZE {
+                    break;
                 }
-                merged_end[nm] = l as u16;
-                merged_dist[nm] = d;
-                nm += 1;
+                let cp_run = if eff_run == run1_u {
+                    same[cp & WINDOW_MASK] as usize
+                } else {
+                    same_bpp[cp & WINDOW_MASK] as usize
+                };
+                if cp_run >= eff_run && data[cp] == data[p] {
+                    let l = match_len_fast(data, cp, p, max_l);
+                    record_ds(&mut best_l, &mut best_d, max_l, d, l);
+                }
+                cur_p1 = prev[end_cp & WINDOW_MASK];
+                t_steps += 1;
             }
         }
 
+        // Store non-dominated Full-AltDC distance-symbol entries:
+        // Protect structural stride distance symbols (d=1, bpp, k*stride_plus_1) from pruning;
+        // prune only non-stride far distance symbols that are strictly dominated by >= 4 fewer extra bits!
         let base = rel * MAX_SEGS_PER_POS;
-        if nm <= MAX_SEGS_PER_POS {
-            mc_count[rel] = nm as u8;
-            for i in 0..nm {
-                mc_end[base + i] = merged_end[i];
-                mc_dist[base + i] = merged_dist[i];
+        let mut nm = 0usize;
+        if best_l[0] as usize == max_l {
+            // d=1 already achieves max_l! Emit only ds=0 + ds(bpp) + ds(stride_plus_1) if present.
+            mc_end[base] = (max_l - 3) as u8;
+            mc_dist[base] = best_d[0];
+            nm = 1;
+            if bpp > 1 {
+                let (dsb, _) = dist_sym_only(bpp);
+                if dsb != 0 && best_l[dsb] >= MIN_MATCH as u16 {
+                    mc_end[base + nm] = (best_l[dsb] - 3) as u8;
+                    mc_dist[base + nm] = best_d[dsb];
+                    nm += 1;
+                }
+            }
+            if stride_plus_1 > bpp && stride_plus_1 < WINDOW_SIZE {
+                let (dss, _) = dist_sym_only(stride_plus_1);
+                if dss != 0 && best_l[dss] >= MIN_MATCH as u16 {
+                    mc_end[base + nm] = (best_l[dss] - 3) as u8;
+                    mc_dist[base + nm] = best_d[dss];
+                    nm += 1;
+                }
             }
         } else {
-            mc_count[rel] = MAX_SEGS_PER_POS as u8;
-            for i in 0..10 {
-                mc_end[base + i] = merged_end[i];
-                mc_dist[base + i] = merged_dist[i];
-            }
-            for i in 0..10 {
-                let src = nm - 10 + i;
-                mc_end[base + 10 + i] = merged_end[src];
-                mc_dist[base + 10 + i] = merged_dist[src];
+            let ds_s1 = if stride_plus_1 > bpp && stride_plus_1 < WINDOW_SIZE {
+                dist_sym_only(stride_plus_1).0
+            } else {
+                99
+            };
+            let ds_s2 = if stride_plus_1 > bpp && stride_plus_1 * 2 < WINDOW_SIZE {
+                dist_sym_only(stride_plus_1 * 2).0
+            } else {
+                99
+            };
+            let mut best_by_eb = [0u16; 14];
+            for ds in 0..30 {
+                let l = best_l[ds];
+                let eb = DIST_EXTRA[ds] as usize;
+                if l >= MIN_MATCH as u16 {
+                    let is_stride = ds <= 3 || ds == ds_s1 || ds == ds_s2;
+                    if !is_stride {
+                        if l == 3 && ds >= 25 {
+                            continue;
+                        }
+                        if eb >= 4 && l <= best_by_eb[eb - 4] {
+                            continue;
+                        }
+                    }
+                    if nm < MAX_SEGS_PER_POS {
+                        mc_end[base + nm] = (l - 3) as u8;
+                        mc_dist[base + nm] = best_d[ds];
+                        nm += 1;
+                    } else if is_stride {
+                        mc_end[base + MAX_SEGS_PER_POS - 1] = (l - 3) as u8;
+                        mc_dist[base + MAX_SEGS_PER_POS - 1] = best_d[ds];
+                    }
+                    if l > best_by_eb[eb] {
+                        for e in eb..14 {
+                            if l > best_by_eb[e] {
+                                best_by_eb[e] = l;
+                            }
+                        }
+                    }
+                }
             }
         }
+        mc_count[rel] = nm as u8;
     }
+}
+
+#[inline(always)]
+fn fast_log2_f64(x: f64) -> f64 {
+    // IEEE-754 exact exponent + minimax polynomial on m in [1, 2), error < 1e-4 bits!
+    let bits = x.to_bits();
+    let exp = ((bits >> 52) & 0x7ff) as i32 - 1023;
+    let m = f64::from_bits((bits & 0x000f_ffff_ffff_ffff) | 0x3ff0_0000_0000_0000);
+    // Transform u = (m - 1) / (m + 1) in [0, 1/3): log2(m) = (2 / ln 2) * (u + u^3/3 + u^5/5)
+    let u = (m - 1.0) / (m + 1.0);
+    let u2 = u * u;
+    let poly = u * (2.885_390_081_777_926_8 + u2 * (0.961_796_693_925_975_6 + u2 * 0.577_078_016_355_585_4));
+    (exp as f64) + poly
 }
 
 fn fixed_entropy_costs(counts: &[u32], out_costs: &mut [u32]) {
@@ -2056,33 +2641,21 @@ fn fixed_entropy_costs(counts: &[u32], out_costs: &mut [u32]) {
     }
     if total == 0 {
         for x in out_costs.iter_mut() {
-            *x = 15 * 256;
+            *x = 15 * 64;
         }
         return;
     }
-    const FRAC_LOG2: [u32; 16] = [
-        0, 22, 43, 63, 82, 100, 118, 134, 150, 165, 179, 193, 207, 220, 232, 244,
-    ];
-    let log2_q8 = |v: u64| -> u32 {
-        if v <= 1 {
-            return 0;
-        }
-        let msb = 63 - v.leading_zeros();
-        let frac = if msb >= 4 {
-            ((v >> (msb - 4)) & 0xf) as usize
-        } else {
-            ((v << (4 - msb)) & 0xf) as usize
-        };
-        msb * 256 + FRAC_LOG2[frac]
-    };
-    let tot_l2 = log2_q8(total);
-    let floor_cost = tot_l2 + 256;
+    let tot_l2 = fast_log2_f64(total as f64);
+    let zero_cost = ((tot_l2 + 1.5) * 64.0) as u32;
+    let zero_cost = zero_cost.min(16 * 64);
     for i in 0..counts.len() {
-        if counts[i] == 0 {
-            out_costs[i] = floor_cost;
+        let c = counts[i];
+        if c == 0 {
+            out_costs[i] = zero_cost;
         } else {
-            let cl2 = log2_q8(counts[i] as u64);
-            out_costs[i] = tot_l2.saturating_sub(cl2).max(64);
+            let bits = tot_l2 - fast_log2_f64(c as f64);
+            let q6 = (bits * 64.0 + 0.5) as u32;
+            out_costs[i] = q6.clamp(32, 15 * 64);
         }
     }
 }
@@ -2092,6 +2665,7 @@ unsafe fn zopfli_optimize_block_tokens(
     block_start: usize,
     block_end: usize,
     bpp: usize,
+    _stride_plus_1: usize,
     n_iters: usize,
     out_tok_offset: usize,
 ) -> (usize, usize) {
@@ -2110,251 +2684,458 @@ unsafe fn zopfli_optimize_block_tokens(
     let blk_dist = &mut *(&raw mut BLK_DIST);
     let best_litlen = &mut *(&raw mut BEST_BLK_LITLEN);
     let best_dist = &mut *(&raw mut BEST_BLK_DIST);
-    let scratch = &mut *(&raw mut BLOCK_SCRATCH);
 
     let mut best_bits = usize::MAX;
     let mut best_n_tok = 0usize;
 
-    // Dual-Basin Zopfli:
-    // Basin 0 = Zlib TOO_FAR seed (`l >= 4 || d <= 4096`)
-    // Basin 1 = Z_FILTERED literal-rich seed (`l >= 6 || (l >= 4 && d <= 128)`) for smooth photo/shadow blocks!
+    // Dual-Basin Full-AltDC Zopfli with fast `mc == 1` path + true RLE/Literal-Dominant Basin!
+    // seed_mode 0: Standard Zlib TOO_FAR seed (`l >= 4 || d <= 4096`)
+    // seed_mode 1: Literal/RLE-dominant seed (`l >= 14 || (d == 1 && l >= 4)`) -> unlocks L0=1 global minimum on smooth photos!
     let mut run_basin =
-        |filtered_seed: bool, max_it: usize, cutoff_after_2: usize, best_bits: &mut usize, best_n_tok: &mut usize| {
+        |seed_mode: usize, max_it: usize, cutoff_after_2: usize, best_bits: &mut usize, best_n_tok: &mut usize| {
             let mut ll_counts = [0u32; 286];
             let mut d_counts = [0u32; 30];
-        {
-            let mut i = 0usize;
-            while i < blen {
-                let mc = mc_count[i] as usize;
-                let mut picked_l = 0usize;
-                let mut picked_d = 0usize;
-                if mc > 0 {
-                    let base = i * MAX_SEGS_PER_POS;
-                    // Pick longest match meeting basin's distance-vs-length filter
-                    for k in (0..mc).rev() {
-                        let l = mc_end[base + k] as usize;
-                        let d = mc_dist[base + k] as usize;
-                        let ok = if !filtered_seed {
-                            l >= 4 || d <= 4096
-                        } else {
-                            l >= 7 || (l >= 5 && d <= 512) || (l >= 4 && d <= 64)
-                        };
-                        if ok {
-                            picked_l = l;
-                            picked_d = d;
-                            break;
-                        }
-                    }
-                }
-                if picked_l >= MIN_MATCH {
-                    ll_counts[LEN_SYMBOL[picked_l] as usize] += 1;
-                    let (ds, _) = dist_sym_only(picked_d);
-                    d_counts[ds] += 1;
-                    i += picked_l;
-                } else {
-                    ll_counts[data[block_start + i] as usize] += 1;
-                    i += 1;
-                }
-            }
-            ll_counts[256] = 1;
-        }
-
-        let mut prev_ll_counts = ll_counts;
-        let mut prev_d_counts = d_counts;
-        let mut basin_best = usize::MAX;
-        let mut basin_best_ll = ll_counts;
-        let mut basin_best_d = d_counts;
-        let mut stale_iters = 0usize;
-
-        let cont_iters = if max_it > 2 { max_it - 2 } else { max_it };
-        let disc_iters = max_it - cont_iters;
-
-        for phase in 0..(cont_iters + disc_iters) {
-            let is_disc = phase >= cont_iters;
-            let iter = phase;
-            let mut ll_cost_q8 = [0u32; 286];
-            let mut d_cost_q8 = [0u32; 30];
-
-            if is_disc {
-                let src_ll = if phase == cont_iters { &basin_best_ll } else { &ll_counts };
-                let src_d = if phase == cont_iters { &basin_best_d } else { &d_counts };
-                let mut ll_lens = [0u8; 286];
-                let mut d_lens = [0u8; 30];
-                build_limited_code_lengths(src_ll, 15, &mut ll_lens);
-                build_limited_code_lengths(src_d, 15, &mut d_lens);
-                for s in 0..286 {
-                    ll_cost_q8[s] = if ll_lens[s] > 0 {
-                        (ll_lens[s] as u32) * 256
-                    } else {
-                        15 * 256 + 128
-                    };
-                }
-                for s in 0..30 {
-                    d_cost_q8[s] = if d_lens[s] > 0 {
-                        (d_lens[s] as u32) * 256
-                    } else {
-                        15 * 256 + 128
-                    };
-                }
-            } else {
-                if iter >= 4 && stale_iters >= 2 {
-                    continue;
-                }
-                let mut blended_ll = [0u32; 286];
-                let mut blended_d = [0u32; 30];
-                let shift = if iter == 0 { 0 } else { 1 };
-                for s in 0..286 {
-                    blended_ll[s] = ll_counts[s] + (prev_ll_counts[s] >> shift) + 1;
-                }
-                for s in 0..30 {
-                    blended_d[s] = d_counts[s] + (prev_d_counts[s] >> shift) + 1;
-                }
-                blended_ll[256] = 1;
-                fixed_entropy_costs(&blended_ll, &mut ll_cost_q8);
-                fixed_entropy_costs(&blended_d, &mut d_cost_q8);
-            }
-
-            let mut len_total_q8 = [0u64; 259];
-            for l in 3..=258 {
-                let ls = LEN_SYMBOL[l] as usize;
-                len_total_q8[l] = (ll_cost_q8[ls] + (LEN_EXTRA[ls - 257] as u32) * 256) as u64;
-            }
-            let mut dist_sym_total_q8 = [0u64; 30];
-            for ds in 0..30 {
-                dist_sym_total_q8[ds] = (d_cost_q8[ds] + (DIST_EXTRA[ds] as u32) * 256) as u64;
-            }
-
-            for k in 1..=blen {
-                dp_cost[k] = u64::MAX >> 2;
-            }
-            dp_cost[0] = 0;
-
-            for i in 0..blen {
-                let cur_c = dp_cost[i];
-                if cur_c >= (u64::MAX >> 3) {
-                    continue;
-                }
-                let lit_c = cur_c + (ll_cost_q8[data[block_start + i] as usize] as u64);
-                if lit_c < dp_cost[i + 1] {
-                    dp_cost[i + 1] = lit_c;
-                    dp_len[i + 1] = 1;
-                    dp_dist[i + 1] = 0;
-                }
-
-                let mc = mc_count[i] as usize;
-                if mc > 0 {
-                    let base = i * MAX_SEGS_PER_POS;
-                    let d0 = mc_dist[base];
-                    if i >= 1
-                        && mc == 1
-                        && mc_end[base] == 258
-                        && mc_count[i - 1] == 1
-                        && mc_end[(i - 1) * MAX_SEGS_PER_POS] == 258
-                        && mc_dist[(i - 1) * MAX_SEGS_PER_POS] == d0
-                    {
-                        let (ds, _) = dist_sym_only(d0 as usize);
-                        let base_c = cur_c + dist_sym_total_q8[ds];
-                        for &l in &[3usize, 4, 10, 18, 34, 66, 130, 257, 258] {
-                            let tc = base_c + len_total_q8[l];
-                            if tc < dp_cost[i + l] {
-                                dp_cost[i + l] = tc;
-                                dp_len[i + l] = l as u16;
-                                dp_dist[i + l] = d0;
+            {
+                let mut i = 0usize;
+                while i < blen {
+                    let mc = mc_count[i] as usize;
+                    let mut picked_l = 0usize;
+                    let mut picked_d = 0usize;
+                    if mc > 0 {
+                        let base = i * MAX_SEGS_PER_POS;
+                        for k in 0..mc {
+                            let l = (mc_end[base + k] as usize) + 3;
+                            let d = mc_dist[base + k] as usize;
+                            let ok = if seed_mode == 0 {
+                                l >= 4 || d <= 4096
+                            } else {
+                                l >= 14 || (d == 1 && l >= 4)
+                            };
+                            if ok && (l > picked_l || (l == picked_l && d < picked_d)) {
+                                picked_l = l;
+                                picked_d = d;
                             }
                         }
+                    }
+                    if picked_l >= MIN_MATCH {
+                        ll_counts[LEN_SYMBOL[picked_l] as usize] += 1;
+                        let (ds, _) = dist_sym_only(picked_d);
+                        d_counts[ds] += 1;
+                        i += picked_l;
+                    } else {
+                        ll_counts[data[block_start + i] as usize] += 1;
+                        i += 1;
+                    }
+                }
+                ll_counts[256] = 1;
+            }
+
+            let mut prev_ll_counts = ll_counts;
+            let mut prev_d_counts = d_counts;
+            let mut basin_best = usize::MAX;
+            let mut basin_best_ll = ll_counts;
+            let mut basin_best_d = d_counts;
+            let mut stale_iters = 0usize;
+
+            let cont_iters = if max_it > 2 { max_it - 2 } else { max_it };
+            let disc_iters = max_it - cont_iters;
+
+            for phase in 0..(cont_iters + disc_iters) {
+                let is_disc = phase >= cont_iters;
+                let exact_dp = phase + 1 == cont_iters + disc_iters;
+                let iter = phase;
+                let mut ll_cost_q8 = [0u32; 286];
+                let mut d_cost_q8 = [0u32; 30];
+
+                if is_disc {
+                    let src_ll = if phase == cont_iters { &basin_best_ll } else { &ll_counts };
+                    let src_d = if phase == cont_iters { &basin_best_d } else { &d_counts };
+                    let mut ll_lens = [0u8; 286];
+                    let mut d_lens = [0u8; 30];
+                    build_limited_code_lengths(src_ll, 15, &mut ll_lens);
+                    build_limited_code_lengths(src_d, 15, &mut d_lens);
+                    for s in 0..286 {
+                        ll_cost_q8[s] = if ll_lens[s] > 0 {
+                            (ll_lens[s] as u32) * 64
+                        } else {
+                            15 * 64 + 48
+                        };
+                    }
+                    for s in 0..30 {
+                        d_cost_q8[s] = if d_lens[s] > 0 {
+                            (d_lens[s] as u32) * 64
+                        } else {
+                            15 * 64 + 48
+                        };
+                    }
+                } else {
+                    if iter >= 3 && stale_iters >= 2 {
                         continue;
                     }
+                    let mut blended_ll = [0u32; 286];
+                    let mut blended_d = [0u32; 30];
+                    if iter == 0 {
+                        blended_ll = ll_counts;
+                        blended_d = d_counts;
+                    } else {
+                        for s in 0..286 {
+                            let c = ll_counts[s];
+                            let p = prev_ll_counts[s];
+                            blended_ll[s] = if c == 0 && p == 0 { 0 } else { c + (p >> 1) };
+                        }
+                        for s in 0..30 {
+                            let c = d_counts[s];
+                            let p = prev_d_counts[s];
+                            blended_d[s] = if c == 0 && p == 0 { 0 } else { c + (p >> 1) };
+                        }
+                    }
+                    blended_ll[256] = 1;
+                    fixed_entropy_costs(&blended_ll, &mut ll_cost_q8);
+                    fixed_entropy_costs(&blended_d, &mut d_cost_q8);
+                }
 
-                    let mut prev_end = MIN_MATCH - 1;
-                    for m in 0..mc {
-                        let seg_e = mc_end[base + m] as usize;
-                        let d = mc_dist[base + m];
-                        let (ds, _) = dist_sym_only(d as usize);
-                        let base_c = cur_c + dist_sym_total_q8[ds];
-                        for l in (prev_end + 1)..=seg_e {
-                            let tc = base_c + len_total_q8[l];
+                let mut len_total_q8 = [0u32; 259];
+                for l in 3..=258 {
+                    let ls = LEN_SYMBOL[l] as usize;
+                    len_total_q8[l] = ll_cost_q8[ls] + (LEN_EXTRA[ls - 257] as u32) * 64;
+                }
+                let mut dist_sym_total_q8 = [0u32; 30];
+                for ds in 0..30 {
+                    dist_sym_total_q8[ds] = d_cost_q8[ds] + (DIST_EXTRA[ds] as u32) * 64;
+                }
+
+                const INF_COST: u32 = u32::MAX >> 1;
+                for k in 1..=blen {
+                    dp_cost[k] = INF_COST;
+                }
+                dp_cost[0] = 0;
+
+                const BUCKET_ENDS: [usize; 14] = [34, 42, 50, 58, 66, 82, 98, 114, 130, 162, 194, 226, 257, 258];
+                let seg_step = if bpp >= 3 { bpp } else { 4 };
+                #[inline(always)]
+                fn relax_seg(
+                    dp_cost: &mut [u32],
+                    dp_len: &mut [u16],
+                    dp_dist: &mut [u16],
+                    len_total: &[u32; 259],
+                    i: usize,
+                    lo: usize,
+                    hi: usize,
+                    base_c: u32,
+                    d: u16,
+                    exact: bool,
+                    step: usize,
+                ) {
+                    if exact || hi <= 48 || hi - lo <= 24 {
+                        for l in lo..=hi {
+                            let tc = base_c + len_total[l];
                             if tc < dp_cost[i + l] {
                                 dp_cost[i + l] = tc;
                                 dp_len[i + l] = l as u16;
                                 dp_dist[i + l] = d;
                             }
                         }
-                        prev_end = seg_e;
+                        return;
+                    }
+                    let head_end = core::cmp::min(hi, 42);
+                    if lo <= head_end {
+                        for l in lo..=head_end {
+                            let tc = base_c + len_total[l];
+                            if tc < dp_cost[i + l] {
+                                dp_cost[i + l] = tc;
+                                dp_len[i + l] = l as u16;
+                                dp_dist[i + l] = d;
+                            }
+                        }
+                    }
+                    let tail_start = core::cmp::max(lo, hi.saturating_sub(10));
+                    let mut l = core::cmp::max(lo, head_end + 1);
+                    while l < tail_start {
+                        let tc = base_c + len_total[l];
+                        if tc < dp_cost[i + l] {
+                            dp_cost[i + l] = tc;
+                            dp_len[i + l] = l as u16;
+                            dp_dist[i + l] = d;
+                        }
+                        l += step;
+                    }
+                    for &bl in &BUCKET_ENDS {
+                        if bl > head_end && bl >= lo && bl < tail_start {
+                            let tc = base_c + len_total[bl];
+                            if tc < dp_cost[i + bl] {
+                                dp_cost[i + bl] = tc;
+                                dp_len[i + bl] = bl as u16;
+                                dp_dist[i + bl] = d;
+                            }
+                        }
+                    }
+                    let ts = core::cmp::max(tail_start, head_end + 1);
+                    for l in ts..=hi {
+                        let tc = base_c + len_total[l];
+                        if tc < dp_cost[i + l] {
+                            dp_cost[i + l] = tc;
+                            dp_len[i + l] = l as u16;
+                            dp_dist[i + l] = d;
+                        }
                     }
                 }
-            }
 
-            let mut n_tok = 0usize;
-            let mut p = blen;
-            while p > 0 {
-                let l = dp_len[p] as usize;
-                let d = dp_dist[p];
-                if d == 0 {
-                    blk_litlen[n_tok] = data[block_start + p - 1] as u16;
-                    blk_dist[n_tok] = 0;
-                    p -= 1;
-                } else {
-                    blk_litlen[n_tok] = l as u16;
-                    blk_dist[n_tok] = d;
-                    p -= l;
+                let mut prev_run258_d: u16 = 0;
+                let mut cur_cont_d: u16 = 0;
+                let mut cur_cont_end: usize = 0;
+
+                for i in 0..blen {
+                    let cur_c = dp_cost[i];
+                    if cur_c >= (INF_COST >> 1) {
+                        prev_run258_d = 0;
+                        continue;
+                    }
+                    let lit_c = cur_c + ll_cost_q8[data[block_start + i] as usize];
+                    if lit_c < dp_cost[i + 1] {
+                        dp_cost[i + 1] = lit_c;
+                        dp_len[i + 1] = 1;
+                        dp_dist[i + 1] = 0;
+                    }
+
+                    let mc = mc_count[i] as usize;
+                    if mc == 0 {
+                        prev_run258_d = 0;
+                        continue;
+                    }
+
+                    let base = i * MAX_SEGS_PER_POS;
+                    // Ultra-fast single-entry path (no sort!)
+                    if mc == 1 {
+                        let l0 = (mc_end[base] as usize) + 3;
+                        let d0 = mc_dist[base];
+                        let (ds, _) = dist_sym_only(d0 as usize);
+                        let base_c = cur_c + dist_sym_total_q8[ds];
+                        if l0 == 258 && prev_run258_d == d0 && i + 516 <= blen {
+                            if d0 != cur_cont_d || i + 258 >= cur_cont_end {
+                                let p_abs = block_start + i;
+                                let du = d0 as usize;
+                                let extra = if p_abs >= du {
+                                    match_len_fast(data, p_abs + 258 - du, p_abs + 258, blen - (i + 258))
+                                } else {
+                                    0
+                                };
+                                cur_cont_d = d0;
+                                cur_cont_end = i + 258 + extra;
+                            }
+                            if i + 516 <= cur_cont_end {
+                                let tc = base_c + len_total_q8[258];
+                                if tc < dp_cost[i + 258] {
+                                    dp_cost[i + 258] = tc;
+                                    dp_len[i + 258] = 258;
+                                    dp_dist[i + 258] = d0;
+                                }
+                                continue;
+                            }
+                        }
+                        prev_run258_d = if l0 == 258 { d0 } else { 0 };
+                        relax_seg(dp_cost, dp_len, dp_dist, &len_total_q8, i, 3, l0, base_c, d0, exact_dp, seg_step);
+                        continue;
+                    }
+
+                    // Build EXACT Non-Monotonic Pareto Envelope ordered by `dist_sym_total_q8[ds]` ascending!
+                    let mut p_cost = [0u32; MAX_SEGS_PER_POS];
+                    let mut p_len = [0u16; MAX_SEGS_PER_POS];
+                    let mut p_dist = [0u16; MAX_SEGS_PER_POS];
+                    for k in 0..mc {
+                        let l = (mc_end[base + k] as u16) + 3;
+                        let d = mc_dist[base + k];
+                        let (ds, _) = dist_sym_only(d as usize);
+                        let c = dist_sym_total_q8[ds];
+                        if k == 0 || (p_cost[k - 1] < c || (p_cost[k - 1] == c && p_len[k - 1] >= l)) {
+                            p_cost[k] = c;
+                            p_len[k] = l;
+                            p_dist[k] = d;
+                        } else {
+                            let mut j = k;
+                            while j > 0 && (p_cost[j - 1] > c || (p_cost[j - 1] == c && p_len[j - 1] < l)) {
+                                p_cost[j] = p_cost[j - 1];
+                                p_len[j] = p_len[j - 1];
+                                p_dist[j] = p_dist[j - 1];
+                                j -= 1;
+                            }
+                            p_cost[j] = c;
+                            p_len[j] = l;
+                            p_dist[j] = d;
+                        }
+                    }
+
+                    if p_len[0] == 258 {
+                        let d0 = p_dist[0];
+                        let base_c = cur_c + p_cost[0];
+                        if prev_run258_d == d0 && i + 516 <= blen {
+                            if d0 != cur_cont_d || i + 258 >= cur_cont_end {
+                                let p_abs = block_start + i;
+                                let du = d0 as usize;
+                                let extra = if p_abs >= du {
+                                    match_len_fast(data, p_abs + 258 - du, p_abs + 258, blen - (i + 258))
+                                } else {
+                                    0
+                                };
+                                cur_cont_d = d0;
+                                cur_cont_end = i + 258 + extra;
+                            }
+                            if i + 516 <= cur_cont_end {
+                                let tc = base_c + len_total_q8[258];
+                                if tc < dp_cost[i + 258] {
+                                    dp_cost[i + 258] = tc;
+                                    dp_len[i + 258] = 258;
+                                    dp_dist[i + 258] = d0;
+                                }
+                                continue;
+                            }
+                        }
+                        prev_run258_d = d0;
+                        relax_seg(dp_cost, dp_len, dp_dist, &len_total_q8, i, 3, 258, base_c, d0, exact_dp, seg_step);
+                        continue;
+                    }
+
+                    let mut next_run258_d: u16 = 0;
+                    let mut prev_end = MIN_MATCH - 1;
+                    for m in 0..mc {
+                        let seg_e = p_len[m] as usize;
+                        if seg_e <= prev_end {
+                            continue;
+                        }
+                        let d = p_dist[m];
+                        let base_c = cur_c + p_cost[m];
+                        if seg_e == 258 {
+                            next_run258_d = d;
+                            if prev_run258_d == d && i + 516 <= blen {
+                                if d != cur_cont_d || i + 258 >= cur_cont_end {
+                                    let p_abs = block_start + i;
+                                    let du = d as usize;
+                                    let extra = if p_abs >= du {
+                                        match_len_fast(data, p_abs + 258 - du, p_abs + 258, blen - (i + 258))
+                                    } else {
+                                        0
+                                    };
+                                    cur_cont_d = d;
+                                    cur_cont_end = i + 258 + extra;
+                                }
+                                if i + 516 <= cur_cont_end {
+                                    let tc = base_c + len_total_q8[258];
+                                    if tc < dp_cost[i + 258] {
+                                        dp_cost[i + 258] = tc;
+                                        dp_len[i + 258] = 258;
+                                        dp_dist[i + 258] = d;
+                                    }
+                                    break;
+                                }
+                            }
+                        }
+                        relax_seg(dp_cost, dp_len, dp_dist, &len_total_q8, i, prev_end + 1, seg_e, base_c, d, exact_dp, seg_step);
+                        prev_end = seg_e;
+                        if prev_end == MAX_MATCH {
+                            break;
+                        }
+                    }
+                    prev_run258_d = next_run258_d;
                 }
-                n_tok += 1;
-            }
-            blk_litlen[..n_tok].reverse();
-            blk_dist[..n_tok].reverse();
 
-            prev_ll_counts = ll_counts;
-            prev_d_counts = d_counts;
-            ll_counts = [0u32; 286];
-            d_counts = [0u32; 30];
-            for k in 0..n_tok {
-                let d = blk_dist[k] as usize;
-                let v = blk_litlen[k] as usize;
-                if d == 0 {
-                    ll_counts[v] += 1;
+                let mut n_tok = 0usize;
+                let mut p = blen;
+                while p > 0 {
+                    let l = dp_len[p] as usize;
+                    let d = dp_dist[p];
+                    if d == 0 {
+                        blk_litlen[n_tok] = data[block_start + p - 1] as u16;
+                        blk_dist[n_tok] = 0;
+                        p -= 1;
+                    } else {
+                        blk_litlen[n_tok] = l as u16;
+                        blk_dist[n_tok] = d;
+                        p -= l;
+                    }
+                    n_tok += 1;
+                }
+                blk_litlen[..n_tok].reverse();
+                blk_dist[..n_tok].reverse();
+
+                prev_ll_counts = ll_counts;
+                prev_d_counts = d_counts;
+                ll_counts = [0u32; 286];
+                d_counts = [0u32; 30];
+                for k in 0..n_tok {
+                    let d = blk_dist[k] as usize;
+                    let v = blk_litlen[k] as usize;
+                    if d == 0 {
+                        ll_counts[v] += 1;
+                    } else {
+                        ll_counts[LEN_SYMBOL[v] as usize] += 1;
+                        let (ds, _) = dist_sym_only(d);
+                        d_counts[ds] += 1;
+                    }
+                }
+                ll_counts[256] = 1;
+
+                let num_stored_chunks = core::cmp::max(1, (blen + 65534) / 65535);
+                let stored_bits = 3 + (num_stored_chunks - 1) * 40 + 32 + blen * 8;
+                let actual_bits = core::cmp::min(estimate_block_bits(&ll_counts, &d_counts), stored_bits);
+                if actual_bits < basin_best {
+                    basin_best = actual_bits;
+                    basin_best_ll = ll_counts;
+                    basin_best_d = d_counts;
+                    stale_iters = 0;
                 } else {
-                    ll_counts[LEN_SYMBOL[v] as usize] += 1;
-                    let (ds, _) = dist_sym_only(d);
-                    d_counts[ds] += 1;
+                    stale_iters += 1;
+                }
+                if actual_bits < *best_bits {
+                    *best_bits = actual_bits;
+                    *best_n_tok = n_tok;
+                    best_litlen[..n_tok].copy_from_slice(&blk_litlen[..n_tok]);
+                    best_dist[..n_tok].copy_from_slice(&blk_dist[..n_tok]);
+                }
+                if phase == 0 && cutoff_after_2 < usize::MAX && basin_best > (cutoff_after_2 * 204) / 200 {
+                    break;
+                }
+                if phase == 1 && basin_best > cutoff_after_2 {
+                    break;
                 }
             }
-            ll_counts[256] = 1;
+            basin_best
+        };
 
-            let mut test_bw = BitWriter::new(scratch);
-            write_deflate_block(
-                &mut test_bw,
-                &data[block_start..block_end],
-                blk_litlen,
-                blk_dist,
-                n_tok,
-                false,
-            );
-            let actual_bits = test_bw.total_bits();
-            if actual_bits < basin_best {
-                basin_best = actual_bits;
-                basin_best_ll = ll_counts;
-                basin_best_d = d_counts;
-                stale_iters = 0;
-            } else {
-                stale_iters += 1;
-            }
-            if actual_bits < *best_bits {
-                *best_bits = actual_bits;
-                *best_n_tok = n_tok;
-                best_litlen[..n_tok].copy_from_slice(&blk_litlen[..n_tok]);
-                best_dist[..n_tok].copy_from_slice(&blk_dist[..n_tok]);
-            }
-            if phase == 1 && basin_best > cutoff_after_2 {
-                break;
-            }
+    // Smart Dual-Basin Selection using symmetric `+-1` (`1` vs `255`) smooth-filtered residual fingerprint!
+    // Palette/Filter-0 blocks have asymmetric `1` vs `255` (c255 ≈ 0); smooth photo/gradient blocks have BOTH c1 and c255 >= 1.5%!
+    let mut c0 = 0usize;
+    let mut c1 = 0usize;
+    let mut c255 = 0usize;
+    let step = if blen > 16384 { blen / 8192 } else { 1 };
+    let mut samp = 0usize;
+    let mut idx_s = block_start;
+    while idx_s < block_end {
+        let v = data[idx_s];
+        if v == 0 {
+            c0 += 1;
+        } else if v == 1 {
+            c1 += 1;
+        } else if v == 255 {
+            c255 += 1;
         }
-        basin_best
-    };
-
-    let b0_bits = run_basin(false, n_iters, usize::MAX, &mut best_bits, &mut best_n_tok);
-    if bpp >= 3 && n_iters >= 3 {
-        let cutoff = (b0_bits * 204) / 200;
-        let _ = run_basin(true, core::cmp::min(6, n_iters), cutoff, &mut best_bits, &mut best_n_tok);
+        samp += 1;
+        idx_s += step;
+    }
+    let sym_min = core::cmp::min(c1, c255);
+    let sym_max = core::cmp::max(c1, c255);
+    let is_smooth_photo = samp > 0
+        && sym_min * 100 >= samp * 2
+        && sym_min * 3 >= sym_max
+        && (c0 + c1 + c255) * 100 >= samp * 55;
+    let maybe_smooth = samp > 0
+        && sym_min * 100 >= samp
+        && sym_min * 4 >= sym_max
+        && c0 * 100 >= samp * 45
+        && blen >= 60_000;
+    let (first_b, second_b) = if is_smooth_photo { (1usize, 0usize) } else { (0usize, 1usize) };
+    let b1_bits = run_basin(first_b, n_iters, usize::MAX, &mut best_bits, &mut best_n_tok);
+    if n_iters >= 3 && (is_smooth_photo || maybe_smooth) {
+        let cutoff = (b1_bits * 202) / 200;
+        let _ = run_basin(second_b, core::cmp::min(5, n_iters), cutoff, &mut best_bits, &mut best_n_tok);
     }
 
     let gl_litlen = &mut *(&raw mut GL_LITLEN);
@@ -2365,16 +3146,254 @@ unsafe fn zopfli_optimize_block_tokens(
     (best_n_tok, best_bits)
 }
 
+#[inline]
+fn eval_slice_lit_rle_bits(slice: &[u8]) -> usize {
+    let n = slice.len();
+    if n == 0 {
+        return 10;
+    }
+    let mut ll = [0u32; 286];
+    let mut dd = [0u32; 30];
+    let mut i = 0usize;
+    while i < n {
+        let b = slice[i];
+        if i > 0 && b == slice[i - 1] {
+            let max_r = core::cmp::min(MAX_MATCH, n - i);
+            let mut r = 1usize;
+            while r < max_r && slice[i + r] == b {
+                r += 1;
+            }
+            if r >= 4 {
+                ll[LEN_SYMBOL[r] as usize] += 1;
+                dd[0] += 1;
+                i += r;
+                continue;
+            }
+        }
+        ll[b as usize] += 1;
+        i += 1;
+    }
+    ll[256] = 1;
+    estimate_block_bits(&ll, &dd)
+}
+
+unsafe fn eval_slice_lz77_bits_stamped(
+    slice: &[u8],
+    bpp: usize,
+    rb: usize,
+    chain: usize,
+    stamp_base: &mut u32,
+) -> usize {
+    let n = slice.len();
+    if n == 0 {
+        return 10;
+    }
+    let head = &mut *(&raw mut HEAD);
+    let prev = &mut *(&raw mut PREV);
+    let head4 = &mut *(&raw mut HEAD4);
+    let prev4 = &mut *(&raw mut PREV4);
+
+    if (*stamp_base as u64) + (n as u64) + 64 >= (u32::MAX as u64) {
+        head.fill(0);
+        head4.fill(0);
+        *stamp_base = 1;
+    }
+    let base = *stamp_base;
+    *stamp_base = base + (n as u32) + 16;
+
+    let mut ll = [0u32; 286];
+    let mut dd = [0u32; 30];
+
+    #[inline(always)]
+    fn insert_pos(
+        slice: &[u8],
+        pos: usize,
+        base: u32,
+        head: &mut [u32; 65536],
+        prev: &mut [u32; RING_SIZE],
+        head4: &mut [u32; 65536],
+        prev4: &mut [u32; RING_SIZE],
+    ) {
+        let hpos = pos & WINDOW_MASK;
+        let tag = base + (pos as u32);
+        let h3 = hash3(slice, pos);
+        prev[hpos] = head[h3];
+        head[h3] = tag;
+        if pos + 3 < slice.len() {
+            let h4 = hash4(slice, pos);
+            prev4[hpos] = head4[h4];
+            head4[h4] = tag;
+        }
+    }
+
+    #[inline(always)]
+    fn find_match(
+        slice: &[u8],
+        pos: usize,
+        bpp: usize,
+        rb: usize,
+        chain: usize,
+        base: u32,
+        prev: &[u32; RING_SIZE],
+        prev4: &[u32; RING_SIZE],
+    ) -> (usize, usize) {
+        let n = slice.len();
+        let max_l = core::cmp::min(MAX_MATCH, n - pos);
+        if max_l < MIN_MATCH {
+            return (0, 0);
+        }
+        let mut bl = 0usize;
+        let mut bd = 0usize;
+        if pos > 0 && slice[pos - 1] == slice[pos] {
+            let l = match_len_fast(slice, pos - 1, pos, max_l);
+            if l >= MIN_MATCH {
+                bl = l;
+                bd = 1;
+                if bl == max_l {
+                    return (bl, bd);
+                }
+            }
+        }
+        if bpp > 1 && pos >= bpp && pos + bpp <= n && slice[pos - bpp] == slice[pos] {
+            let l = match_len_fast(slice, pos - bpp, pos, max_l);
+            if l >= MIN_MATCH && l > bl {
+                bl = l;
+                bd = bpp;
+                if bl == max_l {
+                    return (bl, bd);
+                }
+            }
+        }
+        if rb > bpp && pos >= rb && rb < WINDOW_SIZE {
+            let cp = pos - rb;
+            if slice[cp] == slice[pos] && slice[cp + bl] == slice[pos + bl] {
+                let l = match_len_fast(slice, cp, pos, max_l);
+                if l >= MIN_MATCH && l > bl {
+                    bl = l;
+                    bd = rb;
+                    if bl == max_l {
+                        return (bl, bd);
+                    }
+                }
+            }
+        }
+        let mut cur = prev[pos & WINDOW_MASK];
+        let mut steps = 0usize;
+        let mut prev_cp = pos;
+        while cur >= base && steps < 4 {
+            let cp = (cur - base) as usize;
+            if cp >= prev_cp || pos - cp >= WINDOW_SIZE {
+                break;
+            }
+            prev_cp = cp;
+            if slice[cp + bl] == slice[pos + bl] && slice[cp] == slice[pos] {
+                let l = match_len_fast(slice, cp, pos, max_l);
+                if l >= MIN_MATCH && l > bl {
+                    bl = l;
+                    bd = pos - cp;
+                    if bl == max_l {
+                        return (bl, bd);
+                    }
+                }
+            }
+            cur = prev[cp & WINDOW_MASK];
+            steps += 1;
+        }
+        if max_l >= 4 {
+            let mut cur4 = prev4[pos & WINDOW_MASK];
+            let mut s4 = 0usize;
+            let mut p4 = pos;
+            while cur4 >= base && s4 < chain {
+                let cp = (cur4 - base) as usize;
+                if cp >= p4 || pos - cp >= WINDOW_SIZE {
+                    break;
+                }
+                p4 = cp;
+                if slice[cp + bl] == slice[pos + bl] && slice[cp] == slice[pos] {
+                    let l = match_len_fast(slice, cp, pos, max_l);
+                    if l >= 4 && l > bl {
+                        bl = l;
+                        bd = pos - cp;
+                        if bl == max_l {
+                            break;
+                        }
+                    }
+                }
+                cur4 = prev4[cp & WINDOW_MASK];
+                s4 += 1;
+            }
+        }
+        (bl, bd)
+    }
+
+    let mut pos = 0usize;
+    while pos < n {
+        insert_pos(slice, pos, base, head, prev, head4, prev4);
+        let (mut l, mut d) = find_match(slice, pos, bpp, rb, chain, base, prev, prev4);
+        if l == 3 && d > 4096 {
+            l = 0;
+            d = 0;
+        }
+        if l >= MIN_MATCH {
+            if l < 24 && pos + 1 < n {
+                insert_pos(slice, pos + 1, base, head, prev, head4, prev4);
+                let (l2, d2) = find_match(slice, pos + 1, bpp, rb, chain, base, prev, prev4);
+                if l2 > l + 1 || (l2 == l + 1 && d2 * 4 < d) {
+                    ll[slice[pos] as usize] += 1;
+                    ll[LEN_SYMBOL[l2] as usize] += 1;
+                    let (ds, _) = dist_sym_only(d2);
+                    dd[ds] += 1;
+                    let lim = core::cmp::min(l2, 8);
+                    for k in 2..=lim {
+                        if pos + k < n {
+                            insert_pos(slice, pos + k, base, head, prev, head4, prev4);
+                        }
+                    }
+                    pos += 1 + l2;
+                    continue;
+                }
+                ll[LEN_SYMBOL[l] as usize] += 1;
+                let (ds, _) = dist_sym_only(d);
+                dd[ds] += 1;
+                let lim = core::cmp::min(l, 8);
+                for k in 2..lim {
+                    if pos + k < n {
+                        insert_pos(slice, pos + k, base, head, prev, head4, prev4);
+                    }
+                }
+                pos += l;
+                continue;
+            }
+            ll[LEN_SYMBOL[l] as usize] += 1;
+            let (ds, _) = dist_sym_only(d);
+            dd[ds] += 1;
+            let lim = core::cmp::min(l, 8);
+            for k in 1..lim {
+                if pos + k < n {
+                    insert_pos(slice, pos + k, base, head, prev, head4, prev4);
+                }
+            }
+            pos += l;
+        } else {
+            ll[slice[pos] as usize] += 1;
+            pos += 1;
+        }
+    }
+    ll[256] = 1;
+    estimate_block_bits(&ll, &dd)
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn estimate_raw_bytes(raw_len: usize, bpp: usize, stride_plus_1: usize) -> usize {
     let raw = core::slice::from_raw_parts(&raw const IN_BUF as *const u8, raw_len);
-    let n_tok = fast_lazy_lz77(raw, bpp, stride_plus_1, 48);
-    let mut boundaries = [0usize; 32];
-    let nb = split_blocks_lz(n_tok, raw_len, 12, &mut boundaries);
+    let n_tok = fast_lazy_lz77(raw, bpp, stride_plus_1, 32);
+    let mut boundaries = [0usize; MAX_BLOCKS_CAP + 1];
+    let nb = split_blocks_lz(n_tok, raw_len, 24, &mut boundaries);
     let gl_pos = &*(&raw const GL_POS);
     let mut total_bits = 0usize;
     let mut t0 = 0usize;
     for b in 0..nb {
+        let bstart = boundaries[b];
         let bend = boundaries[b + 1];
         let mut lo = t0;
         let mut hi = n_tok;
@@ -2391,11 +3410,116 @@ pub unsafe extern "C" fn estimate_raw_bytes(raw_len: usize, bpp: usize, stride_p
             let mut ll = [0u32; 286];
             let mut dd = [0u32; 30];
             count_gl_range(t0, t1, &mut ll, &mut dd);
-            total_bits += estimate_block_bits(&ll, &dd);
+            let b0 = estimate_block_bits(&ll, &dd);
+            let b1 = eval_slice_lit_rle_bits(&raw[bstart..bend]);
+            total_bits += core::cmp::min(b0, b1);
         }
         t0 = t1;
     }
     6 + (total_bits + 7) / 8
+}
+
+// Fast native WASM Dual-Model (min(LZ77, Basin-1 LitRLE)) multi-scale band filter optimizer!
+// Reads unfiltered pixels from WORK_SAMPLES and seed filtered raw from IN_BUF -> writes optimized raw to OUT_BUF.
+#[no_mangle]
+pub unsafe extern "C" fn optimize_band_filters_dual(
+    width: usize,
+    height: usize,
+    bpp: usize,
+    effort_scale: usize,
+) -> usize {
+    let stride = width * bpp;
+    let rb = stride + 1;
+    let raw_len = height * rb;
+    let samples = core::slice::from_raw_parts(&raw const WORK_SAMPLES as *const u8, height * stride);
+    let in_raw = core::slice::from_raw_parts(&raw const IN_BUF as *const u8, raw_len);
+    let out_raw = core::slice::from_raw_parts_mut(&raw mut OUT_BUF as *mut u8, raw_len);
+    let scratch = &mut *(&raw mut BLOCK_SCRATCH);
+
+    out_raw.copy_from_slice(in_raw);
+    reset_lz_hash();
+    let mut stamp_base: u32 = 1;
+
+    let scales: &[(usize, usize, usize, usize)] = if effort_scale == 0 {
+        if bpp == 1 {
+            &[(60, 8, 4, 12), (20, 5, 2, 10), (6, 2, 1, 6)]
+        } else {
+            &[(60, 6, 3, 12), (20, 4, 2, 8)]
+        }
+    } else if effort_scale == 1 {
+        &[(60, 6, 3, 10), (20, 4, 2, 6)]
+    } else {
+        &[(60, 4, 2, 8)]
+    };
+
+    for &(band_h, ctx_b, ctx_a, chain) in scales {
+        let mut y0 = 0usize;
+        while y0 < height {
+            let y1 = core::cmp::min(height, y0 + band_h);
+            let band_bytes = (y1 - y0) * rb;
+            let at = y0 * rb;
+            let w0 = y0.saturating_sub(ctx_b) * rb;
+            let w1 = core::cmp::min(height, y1 + ctx_a) * rb;
+
+            scratch[..band_bytes].copy_from_slice(&out_raw[at..at + band_bytes]);
+            let sl0 = &out_raw[w0..w1];
+            let b_lz = eval_slice_lz77_bits_stamped(sl0, bpp, rb, chain, &mut stamp_base);
+            let b_lr = eval_slice_lit_rle_bits(sl0);
+            let mut best_bits = core::cmp::min(b_lz, b_lr);
+            let mut best_t: i32 = -1;
+
+            for t in 0..5u8 {
+                let mut all_same = true;
+                for r in 0..(y1 - y0) {
+                    if scratch[r * rb] != t {
+                        all_same = false;
+                        break;
+                    }
+                }
+                if all_same {
+                    continue;
+                }
+                for y in y0..y1 {
+                    let row_at = y * rb;
+                    out_raw[row_at] = t;
+                    filter_row_slice(
+                        t,
+                        &samples[y * stride..(y + 1) * stride],
+                        if y > 0 { Some(&samples[(y - 1) * stride..y * stride]) } else { None },
+                        bpp,
+                        &mut out_raw[row_at + 1..row_at + rb],
+                    );
+                }
+                let sl = &out_raw[w0..w1];
+                let blz = eval_slice_lz77_bits_stamped(sl, bpp, rb, chain, &mut stamp_base);
+                let blr = eval_slice_lit_rle_bits(sl);
+                let bits = core::cmp::min(blz, blr);
+                if bits < best_bits {
+                    best_bits = bits;
+                    best_t = t as i32;
+                }
+            }
+
+            if best_t >= 0 {
+                let ft = best_t as u8;
+                for y in y0..y1 {
+                    let row_at = y * rb;
+                    out_raw[row_at] = ft;
+                    filter_row_slice(
+                        ft,
+                        &samples[y * stride..(y + 1) * stride],
+                        if y > 0 { Some(&samples[(y - 1) * stride..y * stride]) } else { None },
+                        bpp,
+                        &mut out_raw[row_at + 1..row_at + rb],
+                    );
+                }
+            } else {
+                out_raw[at..at + band_bytes].copy_from_slice(&scratch[..band_bytes]);
+            }
+            y0 = y1;
+        }
+    }
+    raw_len
 }
 
 unsafe fn score_filter_window(
@@ -2729,36 +3853,36 @@ pub unsafe extern "C" fn zopfli_compress_raw(
     let raw = core::slice::from_raw_parts(&raw const IN_BUF as *const u8, raw_len);
     let n_tok_init = fast_lazy_lz77(raw, bpp, stride_plus_1, if effort_scale >= 2 { 32 } else { 64 });
 
-    let mut boundaries = [0usize; 32];
-    let max_blocks = if raw_len <= 1_000_000 { 16 } else { 24 };
+    let mut boundaries = [0usize; MAX_BLOCKS_CAP + 1];
+    let max_blocks = if raw_len <= 1_000_000 { 24 } else { 36 };
     let num_blocks = split_blocks_lz(n_tok_init, raw_len, max_blocks, &mut boundaries);
 
-    let (base_chain, base_iters) = if raw_len <= 1_000_000 {
-        (240usize, 8usize)
+    let (base_bt, base_hc3, base_iters) = if raw_len <= 1_000_000 {
+        (64usize, 16usize, 6usize)
     } else if raw_len <= 2_800_000 {
-        (152usize, 6usize)
+        (48usize, 12usize, 5usize)
     } else {
-        (112usize, 5usize)
+        (40usize, 10usize, 5usize)
     };
-    let (max_chain_dp, n_iters) = if effort_scale == 0 {
-        (base_chain, base_iters)
+    let (bt_depth, hc3_lim, n_iters) = if effort_scale == 0 {
+        (base_bt, base_hc3, base_iters)
     } else if effort_scale == 1 {
-        ((base_chain * 2) / 3, 3usize)
+        ((base_bt * 2) / 3, (base_hc3 * 2) / 3, 4usize)
     } else {
-        (base_chain / 2, 2usize)
+        (core::cmp::max(16, base_bt / 2), core::cmp::max(6, base_hc3 / 2), 3usize)
     };
 
     reset_lz_hash();
-    let mut blk_tok_start = [0usize; 32];
-    let mut blk_tok_len = [0usize; 32];
-    let mut blk_bits = [0usize; 32];
+    let mut blk_tok_start = [0usize; MAX_BLOCKS_CAP];
+    let mut blk_tok_len = [0usize; MAX_BLOCKS_CAP];
+    let mut blk_bits = [0usize; MAX_BLOCKS_CAP];
     let mut cur_tok_off = 0usize;
 
     for b in 0..num_blocks {
         let b_start = boundaries[b];
         let b_end = boundaries[b + 1];
-        populate_block_match_cache(raw, b_start, b_end, bpp, stride_plus_1, max_chain_dp);
-        let (nt, bits) = zopfli_optimize_block_tokens(raw, b_start, b_end, bpp, n_iters, cur_tok_off);
+        populate_block_match_cache(raw, b_start, b_end, bpp, stride_plus_1, bt_depth, hc3_lim);
+        let (nt, bits) = zopfli_optimize_block_tokens(raw, b_start, b_end, bpp, stride_plus_1, n_iters, cur_tok_off);
         blk_tok_start[b] = cur_tok_off;
         blk_tok_len[b] = nt;
         blk_bits[b] = bits;
@@ -2769,11 +3893,11 @@ pub unsafe extern "C" fn zopfli_compress_raw(
     let gl_dist = &*(&raw const GL_DIST);
     let scratch = &mut *(&raw mut BLOCK_SCRATCH);
 
-    let mut active_b_start = [0usize; 32];
-    let mut active_b_end = [0usize; 32];
-    let mut active_t_start = [0usize; 32];
-    let mut active_t_end = [0usize; 32];
-    let mut active_bits = [0usize; 32];
+    let mut active_b_start = [0usize; MAX_BLOCKS_CAP];
+    let mut active_b_end = [0usize; MAX_BLOCKS_CAP];
+    let mut active_t_start = [0usize; MAX_BLOCKS_CAP];
+    let mut active_t_end = [0usize; MAX_BLOCKS_CAP];
+    let mut active_bits = [0usize; MAX_BLOCKS_CAP];
     for b in 0..num_blocks {
         active_b_start[b] = boundaries[b];
         active_b_end[b] = boundaries[b + 1];
@@ -2783,6 +3907,124 @@ pub unsafe extern "C" fn zopfli_compress_raw(
     }
     let mut n_act = num_blocks;
 
+    // Post-Zopfli Token-Level Split Refinement: check if any large Zopfli block benefits from an extra cut!
+    let mut split_any = true;
+    while split_any && n_act + 1 < MAX_BLOCKS_CAP {
+        split_any = false;
+        let mut b = 0usize;
+        while b < n_act && n_act + 1 < MAX_BLOCKS_CAP {
+            let ts = active_t_start[b];
+            let te = active_t_end[b];
+            let n_tok = te - ts;
+            if n_tok >= 2400 {
+                let mut best_m = 0usize;
+                let mut best_tot = active_bits[b];
+                let mut best_c1 = 0usize;
+                let mut best_c2 = 0usize;
+                let mut best_bmid = 0usize;
+
+                // Precompute byte offsets for 15 evenly spaced candidate token cuts
+                let mut cand_m = [0usize; 16];
+                let mut cand_b = [0usize; 16];
+                let mut nc = 0usize;
+                let mut cur_byte = active_b_start[b];
+                let mut next_k = 1usize;
+                let mut next_target = ts + (n_tok * next_k) / 16;
+                for ti in ts..te {
+                    if ti == next_target && next_k <= 15 {
+                        cand_m[nc] = ti;
+                        cand_b[nc] = cur_byte;
+                        nc += 1;
+                        next_k += 1;
+                        next_target = ts + (n_tok * next_k) / 16;
+                    }
+                    let d = gl_dist[ti];
+                    cur_byte += if d == 0 { 1 } else { gl_litlen[ti] as usize };
+                }
+
+                // O(N) incremental prefix-sum scan across all 15 candidate token cuts (15x faster on huge blocks!)
+                let mut tot_ll = [0u32; 286];
+                let mut tot_dd = [0u32; 30];
+                count_gl_range(ts, te, &mut tot_ll, &mut tot_dd);
+                let mut ll1 = [0u32; 286];
+                let mut dd1 = [0u32; 30];
+                let mut ll2 = [0u32; 286];
+                let mut dd2 = [0u32; 30];
+                let mut prev_m = ts;
+
+                for k in 0..nc {
+                    let m = cand_m[k];
+                    for ti in prev_m..m {
+                        let d = gl_dist[ti] as usize;
+                        let v = gl_litlen[ti] as usize;
+                        if d == 0 {
+                            ll1[v] += 1;
+                        } else {
+                            ll1[LEN_SYMBOL[v] as usize] += 1;
+                            let (ds, _) = dist_sym_only(d);
+                            dd1[ds] += 1;
+                        }
+                    }
+                    prev_m = m;
+                    if m <= ts + 250 || m + 250 >= te {
+                        continue;
+                    }
+                    ll1[256] = 1;
+                    for s in 0..286 {
+                        ll2[s] = tot_ll[s].saturating_sub(ll1[s]);
+                    }
+                    ll2[256] = 1;
+                    for s in 0..30 {
+                        dd2[s] = tot_dd[s].saturating_sub(dd1[s]);
+                    }
+                    let c1 = estimate_block_bits(&ll1, &dd1);
+                    let c2 = estimate_block_bits(&ll2, &dd2);
+                    if c1 + c2 + 64 < best_tot {
+                        best_tot = c1 + c2;
+                        best_m = m;
+                        best_bmid = cand_b[k];
+                        best_c1 = c1;
+                        best_c2 = c2;
+                    }
+                }
+
+                if best_m > 0 {
+                    // Verify with exact write_deflate_block!
+                    let mut bw1 = BitWriter::new(scratch);
+                    write_deflate_block(&mut bw1, &raw[active_b_start[b]..best_bmid], &gl_litlen[ts..best_m], &gl_dist[ts..best_m], best_m - ts, false, false);
+                    let e1 = bw1.total_bits();
+                    let mut bw2 = BitWriter::new(scratch);
+                    write_deflate_block(&mut bw2, &raw[best_bmid..active_b_end[b]], &gl_litlen[best_m..te], &gl_dist[best_m..te], te - best_m, false, false);
+                    let e2 = bw2.total_bits();
+                    let _ = (best_c1, best_c2);
+                    if e1 + e2 + 24 < active_bits[b] {
+                        for k in (b + 1..n_act).rev() {
+                            active_b_start[k + 1] = active_b_start[k];
+                            active_b_end[k + 1] = active_b_end[k];
+                            active_t_start[k + 1] = active_t_start[k];
+                            active_t_end[k + 1] = active_t_end[k];
+                            active_bits[k + 1] = active_bits[k];
+                        }
+                        let orig_end = active_b_end[b];
+                        active_b_end[b] = best_bmid;
+                        active_t_end[b] = best_m;
+                        active_bits[b] = e1;
+                        active_b_start[b + 1] = best_bmid;
+                        active_b_end[b + 1] = orig_end;
+                        active_t_start[b + 1] = best_m;
+                        active_t_end[b + 1] = te;
+                        active_bits[b + 1] = e2;
+                        n_act += 1;
+                        split_any = true;
+                        continue;
+                    }
+                }
+            }
+            b += 1;
+        }
+    }
+
+    // Post-Zopfli Adjacent Block Merge (exact write_deflate_block comparison)
     let mut merged_any = true;
     while merged_any && n_act > 1 {
         merged_any = false;
@@ -2799,6 +4041,7 @@ pub unsafe extern "C" fn zopfli_compress_raw(
                     &gl_litlen[ts..te],
                     &gl_dist[ts..te],
                     te - ts,
+                    false,
                     false,
                 );
                 let m_bits = test_bw.total_bits();
@@ -2822,6 +4065,7 @@ pub unsafe extern "C" fn zopfli_compress_raw(
         }
     }
 
+    // Final Emit with Kraft-RLE Huffman Tree Polish!
     let out = core::slice::from_raw_parts_mut(&raw mut OUT_BUF as *mut u8, MAX_OUT);
     out[0] = 0x78;
     out[1] = 0xda;
@@ -2836,6 +4080,7 @@ pub unsafe extern "C" fn zopfli_compress_raw(
             &gl_dist[ts..te],
             te - ts,
             b + 1 == n_act,
+            true,
         );
     }
     bw.flush_align();
