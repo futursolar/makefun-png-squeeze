@@ -5,6 +5,8 @@ fn panic(_info: &core::panic::PanicInfo) -> ! {
     core::arch::wasm32::unreachable()
 }
 
+use core::arch::wasm32::*;
+
 const MAX_PIXELS: usize = 1280 * 720;
 const MAX_RAW: usize = 720 * (1280 * 4 + 1); // 3,687,120
 const MAX_OUT: usize = 4 * 1024 * 1024;
@@ -522,7 +524,7 @@ pub unsafe extern "C" fn filter_samples_mode(width: usize, height: usize, bpp: u
                             hp1 = prev_tab[cp & WINDOW_MASK];
                             continue;
                         }
-                        if p - cp > WINDOW_SIZE {
+                        if p - cp >= WINDOW_SIZE {
                             break;
                         }
                         if out_raw[cp] == out_raw[p] && (bl == 0 || out_raw[cp + bl] == out_raw[p + bl]) {
@@ -550,7 +552,7 @@ pub unsafe extern "C" fn filter_samples_mode(width: usize, height: usize, bpp: u
                                 hp4 = prev4_tab[cp & WINDOW_MASK];
                                 continue;
                             }
-                            if p - cp > WINDOW_SIZE {
+                            if p - cp >= WINDOW_SIZE {
                                 break;
                             }
                             if out_raw[cp] == out_raw[p] && (bl == 0 || out_raw[cp + bl] == out_raw[p + bl]) {
@@ -605,7 +607,7 @@ pub unsafe extern "C" fn filter_samples_mode(width: usize, height: usize, bpp: u
                 let mut prev_cp = p;
                 while hp1 > 0 && steps < 6 {
                     let cp = (hp1 - 1) as usize;
-                    if cp >= prev_cp || p - cp > WINDOW_SIZE {
+                    if cp >= prev_cp || p - cp >= WINDOW_SIZE {
                         break;
                     }
                     prev_cp = cp;
@@ -625,7 +627,7 @@ pub unsafe extern "C" fn filter_samples_mode(width: usize, height: usize, bpp: u
                     let mut p4 = p;
                     while hp4 > 0 && s4 < 10 {
                         let cp = (hp4 - 1) as usize;
-                        if cp >= p4 || p - cp > WINDOW_SIZE {
+                        if cp >= p4 || p - cp >= WINDOW_SIZE {
                             break;
                         }
                         p4 = cp;
@@ -1351,13 +1353,26 @@ unsafe fn update_lz_hash_bpp(data: &[u8], pos: usize, bpp: usize) {
 #[inline(always)]
 fn match_len_fast(data: &[u8], p1: usize, p2: usize, max_l: usize) -> usize {
     let mut l = 0usize;
-    while l + 8 <= max_l {
-        let a = unsafe { (data.as_ptr().add(p1 + l) as *const u64).read_unaligned() };
-        let b = unsafe { (data.as_ptr().add(p2 + l) as *const u64).read_unaligned() };
-        if a != b {
-            return l + ((a ^ b).trailing_zeros() as usize >> 3);
+    unsafe {
+        let ptr1 = data.as_ptr().add(p1);
+        let ptr2 = data.as_ptr().add(p2);
+        while l + 16 <= max_l {
+            let va = v128_load(ptr1.add(l) as *const v128);
+            let vb = v128_load(ptr2.add(l) as *const v128);
+            let eq_mask = u8x16_bitmask(u8x16_eq(va, vb)) as u32;
+            if eq_mask != 0xffff {
+                return l + ((!eq_mask).trailing_zeros() as usize);
+            }
+            l += 16;
         }
-        l += 8;
+        while l + 8 <= max_l {
+            let a = (ptr1.add(l) as *const u64).read_unaligned();
+            let b = (ptr2.add(l) as *const u64).read_unaligned();
+            if a != b {
+                return l + ((a ^ b).trailing_zeros() as usize >> 3);
+            }
+            l += 8;
+        }
     }
     while l < max_l && data[p1 + l] == data[p2 + l] {
         l += 1;
@@ -1444,7 +1459,7 @@ unsafe fn fast_lazy_lz77(data: &[u8], bpp: usize, stride_plus_1: usize, max_chai
                 let cp = end_cp - trans_off;
                 if cp < p {
                     let d = p - cp;
-                    if d > WINDOW_SIZE {
+                    if d >= WINDOW_SIZE {
                         break;
                     }
                     let cp_run = if eff_run == run1 {
@@ -1479,7 +1494,7 @@ unsafe fn fast_lazy_lz77(data: &[u8], bpp: usize, stride_plus_1: usize, max_chai
         let mut prev_cp = p;
         while cur_p1 > 0 && steps < 8 {
             let cp = (cur_p1 - 1) as usize;
-            if cp >= prev_cp || p - cp > WINDOW_SIZE {
+            if cp >= prev_cp || p - cp >= WINDOW_SIZE {
                 break;
             }
             prev_cp = cp;
@@ -1503,7 +1518,7 @@ unsafe fn fast_lazy_lz77(data: &[u8], bpp: usize, stride_plus_1: usize, max_chai
             let mut p4 = p;
             while cur4 > 0 && s4 < max_chain {
                 let cp = (cur4 - 1) as usize;
-                if cp >= p4 || p - cp > WINDOW_SIZE {
+                if cp >= p4 || p - cp >= WINDOW_SIZE {
                     break;
                 }
                 p4 = cp;
@@ -1867,7 +1882,7 @@ unsafe fn populate_block_match_cache(
                         break;
                     }
                     let d = p - cp;
-                    if d > WINDOW_SIZE {
+                    if d >= WINDOW_SIZE {
                         break;
                     }
                     prev_cp = cp;
@@ -1898,7 +1913,7 @@ unsafe fn populate_block_match_cache(
                 let mut best4 = chain_best.max(3);
                 while cur4 > 0 && steps4 < walk_lim && best4 < max_l {
                     let cp = (cur4 - 1) as usize;
-                    if cp >= prev_cp4 || p - cp > WINDOW_SIZE {
+                    if cp >= prev_cp4 || p - cp >= WINDOW_SIZE {
                         break;
                     }
                     prev_cp4 = cp;
@@ -1944,7 +1959,7 @@ unsafe fn populate_block_match_cache(
                         continue;
                     }
                     let d = p - cp;
-                    if d > WINDOW_SIZE {
+                    if d >= WINDOW_SIZE {
                         break;
                     }
                     let cp_run = if eff_run == run1 {
@@ -2103,9 +2118,10 @@ unsafe fn zopfli_optimize_block_tokens(
     // Dual-Basin Zopfli:
     // Basin 0 = Zlib TOO_FAR seed (`l >= 4 || d <= 4096`)
     // Basin 1 = Z_FILTERED literal-rich seed (`l >= 6 || (l >= 4 && d <= 128)`) for smooth photo/shadow blocks!
-    let mut run_basin = |filtered_seed: bool, max_it: usize, best_bits: &mut usize, best_n_tok: &mut usize| {
-        let mut ll_counts = [0u32; 286];
-        let mut d_counts = [0u32; 30];
+    let mut run_basin =
+        |filtered_seed: bool, max_it: usize, cutoff_after_2: usize, best_bits: &mut usize, best_n_tok: &mut usize| {
+            let mut ll_counts = [0u32; 286];
+            let mut d_counts = [0u32; 30];
         {
             let mut i = 0usize;
             while i < blen {
@@ -2228,22 +2244,22 @@ unsafe fn zopfli_optimize_block_tokens(
                 let mc = mc_count[i] as usize;
                 if mc > 0 {
                     let base = i * MAX_SEGS_PER_POS;
-                    if i >= bpp
+                    let d0 = mc_dist[base];
+                    if i >= 1
                         && mc == 1
-                        && (mc_dist[base] as usize) <= bpp
                         && mc_end[base] == 258
-                        && mc_count[i - bpp] == 1
-                        && mc_end[(i - bpp) * MAX_SEGS_PER_POS] == 258
+                        && mc_count[i - 1] == 1
+                        && mc_end[(i - 1) * MAX_SEGS_PER_POS] == 258
+                        && mc_dist[(i - 1) * MAX_SEGS_PER_POS] == d0
                     {
-                        let d = mc_dist[base];
-                        let (ds, _) = dist_sym_only(d as usize);
+                        let (ds, _) = dist_sym_only(d0 as usize);
                         let base_c = cur_c + dist_sym_total_q8[ds];
                         for &l in &[3usize, 4, 10, 18, 34, 66, 130, 257, 258] {
                             let tc = base_c + len_total_q8[l];
                             if tc < dp_cost[i + l] {
                                 dp_cost[i + l] = tc;
                                 dp_len[i + l] = l as u16;
-                                dp_dist[i + l] = d;
+                                dp_dist[i + l] = d0;
                             }
                         }
                         continue;
@@ -2328,16 +2344,17 @@ unsafe fn zopfli_optimize_block_tokens(
                 best_litlen[..n_tok].copy_from_slice(&blk_litlen[..n_tok]);
                 best_dist[..n_tok].copy_from_slice(&blk_dist[..n_tok]);
             }
+            if phase == 1 && basin_best > cutoff_after_2 {
+                break;
+            }
         }
         basin_best
     };
 
-    let b0_bits = run_basin(false, n_iters, &mut best_bits, &mut best_n_tok);
+    let b0_bits = run_basin(false, n_iters, usize::MAX, &mut best_bits, &mut best_n_tok);
     if bpp >= 3 && n_iters >= 3 {
-        let b1_probe = run_basin(true, 2, &mut best_bits, &mut best_n_tok);
-        if b1_probe <= (b0_bits * 204) / 200 {
-            let _ = run_basin(true, core::cmp::min(6, n_iters), &mut best_bits, &mut best_n_tok);
-        }
+        let cutoff = (b0_bits * 204) / 200;
+        let _ = run_basin(true, core::cmp::min(6, n_iters), cutoff, &mut best_bits, &mut best_n_tok);
     }
 
     let gl_litlen = &mut *(&raw mut GL_LITLEN);
@@ -2478,7 +2495,7 @@ unsafe fn score_filter_window(
                         hp1 = prev_tab[cp & WINDOW_MASK];
                         continue;
                     }
-                    if p - cp > WINDOW_SIZE {
+                    if p - cp >= WINDOW_SIZE {
                         break;
                     }
                     if out_raw[cp] == out_raw[p] && (bl == 0 || out_raw[cp + bl] == out_raw[p + bl]) {
@@ -2507,7 +2524,7 @@ unsafe fn score_filter_window(
                         hp4 = prev4_tab[cp & WINDOW_MASK];
                         continue;
                     }
-                    if p - cp > WINDOW_SIZE {
+                    if p - cp >= WINDOW_SIZE {
                         break;
                     }
                     if out_raw[cp] == out_raw[p] && (bl == 0 || out_raw[cp + bl] == out_raw[p + bl]) {
@@ -2703,20 +2720,32 @@ pub unsafe extern "C" fn polish_raw_filters(width: usize, height: usize, bpp: us
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn zopfli_compress_raw(raw_len: usize, bpp: usize, stride_plus_1: usize) -> usize {
+pub unsafe extern "C" fn zopfli_compress_raw(
+    raw_len: usize,
+    bpp: usize,
+    stride_plus_1: usize,
+    effort_scale: usize,
+) -> usize {
     let raw = core::slice::from_raw_parts(&raw const IN_BUF as *const u8, raw_len);
-    let n_tok_init = fast_lazy_lz77(raw, bpp, stride_plus_1, 64);
+    let n_tok_init = fast_lazy_lz77(raw, bpp, stride_plus_1, if effort_scale >= 2 { 32 } else { 64 });
 
     let mut boundaries = [0usize; 32];
     let max_blocks = if raw_len <= 1_000_000 { 16 } else { 24 };
     let num_blocks = split_blocks_lz(n_tok_init, raw_len, max_blocks, &mut boundaries);
 
-    let (max_chain_dp, n_iters) = if raw_len <= 1_000_000 {
+    let (base_chain, base_iters) = if raw_len <= 1_000_000 {
         (240usize, 8usize)
     } else if raw_len <= 2_800_000 {
         (152usize, 6usize)
     } else {
         (112usize, 5usize)
+    };
+    let (max_chain_dp, n_iters) = if effort_scale == 0 {
+        (base_chain, base_iters)
+    } else if effort_scale == 1 {
+        ((base_chain * 2) / 3, 3usize)
+    } else {
+        (base_chain / 2, 2usize)
     };
 
     reset_lz_hash();

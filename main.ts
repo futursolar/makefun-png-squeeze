@@ -116,7 +116,7 @@ const wasm = wasmInstance.exports as {
   filter_samples_mode: (width: number, height: number, bpp: number, mode: number) => number;
   estimate_raw_bytes: (rawLen: number, bpp: number, stridePlus1: number) => number;
   polish_raw_filters: (width: number, height: number, bpp: number) => number;
-  zopfli_compress_raw: (rawLen: number, bpp: number, stridePlus1: number) => number;
+  zopfli_compress_raw: (rawLen: number, bpp: number, stridePlus1: number, effortScale: number) => number;
 };
 
 interface FormSpec {
@@ -296,11 +296,11 @@ function filterRowInto(ft: number, cur: Uint8Array, prev: Uint8Array | null, bpp
   }
 }
 
-function coarseBandPass(samples: Uint8Array, rawIn: Uint8Array, width: number, height: number, bpp: number, useFiltered: boolean): Uint8Array {
+function coarseBandPass(samples: Uint8Array, rawIn: Uint8Array, width: number, height: number, bpp: number, useFiltered: boolean, effortScale: number): Uint8Array {
   const raw = rawIn.slice();
   const stride = width * bpp;
   const rb = stride + 1;
-  const bands = bpp === 3 ? [60, 20, 4] : [60, 20];
+  const bands = (bpp === 3 && effortScale === 0) ? [60, 20, 4] : [60, 20];
   const lvl = bpp === 3 ? 4 : 3;
   const strategy = useFiltered ? constants.Z_FILTERED : constants.Z_DEFAULT_STRATEGY;
   const dictCap = bpp === 3 ? 24576 : 32768;
@@ -345,7 +345,7 @@ function pngOverheadBytes(form: FormSpec): number {
   return 8 + 25 + 12 + 12 + (form.plte ? 12 + form.plte.length : 0) + (form.trns ? 12 + form.trns.length : 0);
 }
 
-function compressOptimalPng(rgba: Uint8Array, width: number, height: number): Uint8Array {
+function compressOptimalPng(rgba: Uint8Array, width: number, height: number, cumRawRef: { bytes: number }): Uint8Array {
   const forms = buildForms(rgba, width, height);
 
   interface ScreenedCand {
@@ -420,35 +420,63 @@ function compressOptimalPng(rgba: Uint8Array, width: number, height: number): Ui
 
   ranked.sort((a, b) => a.scoreBytes - b.scoreBytes);
   const topSeed = ranked[0];
+  const projectedCum = cumRawRef.bytes + topSeed.raw.length;
+  const effortScale = projectedCum > 22_000_000 ? 2 : projectedCum > 17_000_000 ? 1 : 0;
+
   if (!(topSeed.form.colourType === 3 && topSeed.scoreBytes < 20000)) {
-    const coarseRaw = coarseBandPass(topSeed.form.samples, topSeed.raw, width, height, topSeed.form.bpp, topSeed.useFiltered);
+    const coarseRaw = coarseBandPass(topSeed.form.samples, topSeed.raw, width, height, topSeed.form.bpp, topSeed.useFiltered, effortScale);
     evalFast(topSeed.form, `${topSeed.tag}_cb`, coarseRaw);
     ranked.sort((a, b) => a.scoreBytes - b.scoreBytes);
     const fineSeed = ranked[0];
-    new Uint8Array(wasm.memory.buffer, wasm.get_work_ptr(), fineSeed.form.samples.length).set(fineSeed.form.samples);
-    new Uint8Array(wasm.memory.buffer, wasm.get_in_ptr(), fineSeed.raw.length).set(fineSeed.raw);
-    const polLen = wasm.polish_raw_filters(width, height, fineSeed.form.bpp);
-    const polRaw = new Uint8Array(wasm.memory.buffer, wasm.get_out_ptr(), polLen).slice();
-    evalFast(fineSeed.form, `${fineSeed.tag}_pol`, polRaw);
+    if (effortScale < 2) {
+      new Uint8Array(wasm.memory.buffer, wasm.get_work_ptr(), fineSeed.form.samples.length).set(fineSeed.form.samples);
+      new Uint8Array(wasm.memory.buffer, wasm.get_in_ptr(), fineSeed.raw.length).set(fineSeed.raw);
+      const polLen = wasm.polish_raw_filters(width, height, fineSeed.form.bpp);
+      const polRaw = new Uint8Array(wasm.memory.buffer, wasm.get_out_ptr(), polLen).slice();
+      evalFast(fineSeed.form, `${fineSeed.tag}_pol`, polRaw);
+    }
   }
 
   ranked.sort((a, b) => a.scoreBytes - b.scoreBytes);
   const winner = ranked[0];
+  cumRawRef.bytes += winner.raw.length;
 
   const wIn = new Uint8Array(wasm.memory.buffer, wasm.get_in_ptr(), winner.raw.length);
   wIn.set(winner.raw);
-  const zopLen = wasm.zopfli_compress_raw(winner.raw.length, winner.form.bpp, width * winner.form.bpp + 1);
-  const bestIdat = new Uint8Array(wasm.memory.buffer, wasm.get_out_ptr(), zopLen).slice();
+  const zopLen = wasm.zopfli_compress_raw(winner.raw.length, winner.form.bpp, width * winner.form.bpp + 1, effortScale);
+  let bestIdat: Uint8Array | null = null;
+  if (zopLen > 0) {
+    const candIdat = new Uint8Array(wasm.memory.buffer, wasm.get_out_ptr(), zopLen).slice();
+    try {
+      const inflated = inflateSync(candIdat);
+      if (inflated.byteLength === winner.raw.byteLength && Buffer.compare(inflated, winner.raw) === 0) {
+        bestIdat = candIdat;
+      }
+    } catch {
+      bestIdat = null;
+    }
+  }
+  if (bestIdat === null || winner.useFiltered) {
+    const z9 = new Uint8Array(deflateSync(winner.raw, {
+      level: 9,
+      memLevel: 8,
+      strategy: winner.useFiltered ? constants.Z_FILTERED : constants.Z_DEFAULT_STRATEGY,
+    }));
+    if (bestIdat === null || z9.byteLength < bestIdat.byteLength) {
+      bestIdat = z9;
+    }
+  }
   return buildPng(width, height, winner.form.colourType, winner.form.plte, winner.form.trns, bestIdat);
 }
 
 const inputDir = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const outputDir = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
+const cumRawRef = { bytes: 0 };
 
 for (const id of readdirSync(inputDir).sort()) {
   const src = new Uint8Array(readFileSync(join(inputDir, id, 'image.png')));
   const { width, height, rgba } = decodePng(src);
-  const outPng = compressOptimalPng(rgba, width, height);
+  const outPng = compressOptimalPng(rgba, width, height, cumRawRef);
   const dstDir = join(outputDir, id);
   mkdirSync(dstDir, { recursive: true, mode: 0o755 });
   chmodSync(dstDir, 0o755);
