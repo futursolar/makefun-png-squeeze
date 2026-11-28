@@ -15,7 +15,7 @@ const MIN_MATCH: usize = 3;
 
 // Max single Zopfli block = 960,000 bytes (> 922,320 so all 1bpp 1280x720 images fit in 1 block if optimal!)
 const MAX_BLOCK: usize = 960_000;
-const MAX_SEGS_PER_POS: usize = 12;
+const MAX_SEGS_PER_POS: usize = 20;
 
 // Zero-initialized BSS buffers (0 bytes in .wasm binary!)
 static mut IN_BUF: [u8; MAX_RAW] = [0; MAX_RAW];
@@ -1828,6 +1828,9 @@ unsafe fn populate_block_match_cache(
                 stride_plus_1,
                 stride_plus_1 + bpp,
                 stride_plus_1 * 2,
+                stride_plus_1 * 3,
+                stride_plus_1 * 4,
+                stride_plus_1 * 5,
             ] {
                 if vd > bpp && vd <= p && vd <= WINDOW_SIZE {
                     let cp = p - vd;
@@ -1847,7 +1850,6 @@ unsafe fn populate_block_match_cache(
             let prev4 = &*(&raw const PREV4);
             let mut chain_best = fast_covered.max(MIN_MATCH - 1);
 
-            // 2a. HC3: walk up to 48 steps on 1bpp, 32 steps on multi-bpp
             {
                 let mut cur_p1 = prev[p & WINDOW_MASK];
                 let mut steps = 0usize;
@@ -1855,18 +1857,17 @@ unsafe fn populate_block_match_cache(
                 let hc3_lim = if run1 >= 8 {
                     16usize
                 } else if bpp == 1 {
-                    48usize
+                    64usize
                 } else {
-                    32usize
+                    48usize
                 };
-                let hc3_max_d = if bpp == 1 { WINDOW_SIZE } else { 8192usize };
                 while cur_p1 > 0 && steps < hc3_lim && chain_best < max_l {
                     let cp = (cur_p1 - 1) as usize;
                     if cp >= prev_cp {
                         break;
                     }
                     let d = p - cp;
-                    if d > hc3_max_d {
+                    if d > WINDOW_SIZE {
                         break;
                     }
                     prev_cp = cp;
@@ -2020,14 +2021,14 @@ unsafe fn populate_block_match_cache(
             }
         } else {
             mc_count[rel] = MAX_SEGS_PER_POS as u8;
-            for i in 0..6 {
+            for i in 0..10 {
                 mc_end[base + i] = merged_end[i];
                 mc_dist[base + i] = merged_dist[i];
             }
-            for i in 0..6 {
-                let src = nm - 6 + i;
-                mc_end[base + 6 + i] = merged_end[src];
-                mc_dist[base + 6 + i] = merged_dist[src];
+            for i in 0..10 {
+                let src = nm - 10 + i;
+                mc_end[base + 10 + i] = merged_end[src];
+                mc_dist[base + 10 + i] = merged_dist[src];
             }
         }
     }
@@ -2561,16 +2562,16 @@ pub unsafe extern "C" fn polish_raw_filters(width: usize, height: usize, bpp: us
 
     out_raw.copy_from_slice(in_raw);
 
-    let scales: &[(usize, usize)] = if bpp >= 3 { &[(3, 1)] } else { &[(4, 2), (1, 1)] };
+    let scales: &[(usize, usize)] = if bpp >= 3 { &[(3, 1), (1, 1)] } else { &[(4, 2), (1, 1)] };
     for &(band_h, look_rows) in scales {
         let n_tok = fast_lazy_lz77(out_raw, bpp, rb, 24);
         let gl_pos = &*(&raw const GL_POS);
 
-        let mut sec_ll_cost = [[8 * 256u32; 286]; 4];
-        let mut sec_d_cost = [[5 * 256u32; 30]; 4];
+        let mut sec_ll_cost = [[8 * 256u32; 286]; 16];
+        let mut sec_d_cost = [[5 * 256u32; 30]; 16];
         let mut t0 = 0usize;
-        for q in 0..4 {
-            let q_end_byte = if q == 3 { raw_len } else { ((height * (q + 1)) / 4) * rb };
+        for q in 0..16 {
+            let q_end_byte = if q == 15 { raw_len } else { ((height * (q + 1)) / 16) * rb };
             let mut lo = t0;
             let mut hi = n_tok;
             while lo < hi {
@@ -2615,7 +2616,7 @@ pub unsafe extern "C" fn polish_raw_filters(width: usize, height: usize, bpp: us
             let band_bytes = (y1 - y0) * rb;
             let at = y0 * rb;
             let eval_end = core::cmp::min(height, y1 + look_rows) * rb;
-            let q = core::cmp::min(3, (y0 * 4) / height.max(1));
+            let q = core::cmp::min(15, (y0 * 16) / height.max(1));
 
             scratch[..band_bytes].copy_from_slice(&out_raw[at..at + band_bytes]);
             let mut best_score = score_filter_window(
@@ -2711,11 +2712,11 @@ pub unsafe extern "C" fn zopfli_compress_raw(raw_len: usize, bpp: usize, stride_
     let num_blocks = split_blocks_lz(n_tok_init, raw_len, max_blocks, &mut boundaries);
 
     let (max_chain_dp, n_iters) = if raw_len <= 1_000_000 {
-        (224usize, 8usize)
+        (320usize, 11usize)
     } else if raw_len <= 2_800_000 {
-        (128usize, 5usize)
+        (192usize, 7usize)
     } else {
-        (96usize, 5usize)
+        (160usize, 6usize)
     };
 
     reset_lz_hash();

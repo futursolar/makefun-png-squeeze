@@ -296,19 +296,25 @@ function filterRowInto(ft: number, cur: Uint8Array, prev: Uint8Array | null, bpp
   }
 }
 
-function coarseBandPass(samples: Uint8Array, rawIn: Uint8Array, width: number, height: number, bpp: number): Uint8Array {
+function coarseBandPass(samples: Uint8Array, rawIn: Uint8Array, width: number, height: number, bpp: number, useFiltered: boolean): Uint8Array {
   const raw = rawIn.slice();
   const stride = width * bpp;
   const rb = stride + 1;
-  for (const bandH of [60, 20]) {
+  const bands = bpp === 4 ? [60, 20] : [60, 20, 4];
+  const lvl = bpp === 4 ? 3 : 4;
+  const strategy = useFiltered ? constants.Z_FILTERED : constants.Z_DEFAULT_STRATEGY;
+  const dictCap = bpp === 4 ? 32768 : 24576;
+  for (const bandH of bands) {
+    const ctxB = bandH >= 20 ? 12 : 6;
+    const ctxA = bandH >= 20 ? 6 : 3;
     for (let y0 = 0; y0 < height; y0 += bandH) {
       const y1 = Math.min(height, y0 + bandH);
       const saved = raw.slice(y0 * rb, y1 * rb);
-      const w0 = Math.max(0, y0 - 12) * rb;
-      const w1 = Math.min(height, y1 + 6) * rb;
-      const dict = raw.subarray(Math.max(0, w0 - 32768), w0);
+      const w0 = Math.max(0, y0 - ctxB) * rb;
+      const w1 = Math.min(height, y1 + ctxA) * rb;
+      const dict = raw.subarray(Math.max(0, w0 - dictCap), w0);
       const slice = raw.subarray(w0, w1);
-      const opts = dict.length > 0 ? { level: 3, memLevel: 8, dictionary: dict } : { level: 3, memLevel: 8 };
+      const opts = dict.length > 0 ? { level: lvl, memLevel: 8, strategy, dictionary: dict } : { level: lvl, memLevel: 8, strategy };
       let bestLen = deflateSync(slice, opts).length;
       let bestT = -1;
       for (let t = 0; t < 5; t++) {
@@ -389,6 +395,7 @@ function compressOptimalPng(rgba: Uint8Array, width: number, height: number): Ui
     tag: string;
     raw: Uint8Array;
     scoreBytes: number;
+    useFiltered: boolean;
   }
 
   const ranked: RankedCand[] = [];
@@ -396,11 +403,15 @@ function compressOptimalPng(rgba: Uint8Array, width: number, height: number): Ui
     const overhead = pngOverheadBytes(form);
     const zDef = deflateSync(raw, { level: 7, memLevel: 8, strategy: constants.Z_DEFAULT_STRATEGY });
     let bestLen = zDef.byteLength;
-    if (form.bpp >= 3) {
+    let useFiltered = false;
+    if (form.bpp === 3) {
       const zFilt = deflateSync(raw, { level: 7, memLevel: 8, strategy: constants.Z_FILTERED });
-      if (zFilt.byteLength < bestLen) bestLen = zFilt.byteLength;
+      if (zFilt.byteLength < zDef.byteLength * 0.985) {
+        bestLen = zFilt.byteLength;
+        useFiltered = true;
+      }
     }
-    ranked.push({ form, tag, raw, scoreBytes: overhead + bestLen });
+    ranked.push({ form, tag, raw, scoreBytes: overhead + bestLen, useFiltered });
   };
 
   for (const pf of preFinalists) {
@@ -410,7 +421,7 @@ function compressOptimalPng(rgba: Uint8Array, width: number, height: number): Ui
   ranked.sort((a, b) => a.scoreBytes - b.scoreBytes);
   const topSeed = ranked[0];
   if (!(topSeed.form.colourType === 3 && topSeed.scoreBytes < 20000)) {
-    const coarseRaw = coarseBandPass(topSeed.form.samples, topSeed.raw, width, height, topSeed.form.bpp);
+    const coarseRaw = coarseBandPass(topSeed.form.samples, topSeed.raw, width, height, topSeed.form.bpp, topSeed.useFiltered);
     evalFast(topSeed.form, `${topSeed.tag}_cb`, coarseRaw);
     ranked.sort((a, b) => a.scoreBytes - b.scoreBytes);
     const fineSeed = ranked[0];
