@@ -1857,9 +1857,9 @@ unsafe fn populate_block_match_cache(
                 let hc3_lim = if run1 >= 8 {
                     16usize
                 } else if bpp == 1 {
-                    64usize
+                    56usize
                 } else {
-                    48usize
+                    40usize
                 };
                 while cur_p1 > 0 && steps < hc3_lim && chain_best < max_l {
                     let cp = (cur_p1 - 1) as usize;
@@ -2564,7 +2564,7 @@ pub unsafe extern "C" fn polish_raw_filters(width: usize, height: usize, bpp: us
 
     let scales: &[(usize, usize)] = if bpp >= 3 { &[(3, 1), (1, 1)] } else { &[(4, 2), (1, 1)] };
     for &(band_h, look_rows) in scales {
-        let n_tok = fast_lazy_lz77(out_raw, bpp, rb, 24);
+        let n_tok = fast_lazy_lz77(out_raw, bpp, rb, 20);
         let gl_pos = &*(&raw const GL_POS);
 
         let mut sec_ll_cost = [[8 * 256u32; 286]; 16];
@@ -2712,11 +2712,11 @@ pub unsafe extern "C" fn zopfli_compress_raw(raw_len: usize, bpp: usize, stride_
     let num_blocks = split_blocks_lz(n_tok_init, raw_len, max_blocks, &mut boundaries);
 
     let (max_chain_dp, n_iters) = if raw_len <= 1_000_000 {
-        (320usize, 11usize)
+        (240usize, 8usize)
     } else if raw_len <= 2_800_000 {
-        (192usize, 7usize)
+        (152usize, 6usize)
     } else {
-        (160usize, 6usize)
+        (112usize, 5usize)
     };
 
     reset_lz_hash();

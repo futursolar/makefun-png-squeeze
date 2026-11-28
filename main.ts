@@ -300,10 +300,10 @@ function coarseBandPass(samples: Uint8Array, rawIn: Uint8Array, width: number, h
   const raw = rawIn.slice();
   const stride = width * bpp;
   const rb = stride + 1;
-  const bands = bpp === 4 ? [60, 20] : [60, 20, 4];
-  const lvl = bpp === 4 ? 3 : 4;
+  const bands = bpp === 3 ? [60, 20, 4] : [60, 20];
+  const lvl = bpp === 3 ? 4 : 3;
   const strategy = useFiltered ? constants.Z_FILTERED : constants.Z_DEFAULT_STRATEGY;
-  const dictCap = bpp === 4 ? 32768 : 24576;
+  const dictCap = bpp === 3 ? 24576 : 32768;
   for (const bandH of bands) {
     const ctxB = bandH >= 20 ? 12 : 6;
     const ctxA = bandH >= 20 ? 6 : 3;
@@ -401,11 +401,11 @@ function compressOptimalPng(rgba: Uint8Array, width: number, height: number): Ui
   const ranked: RankedCand[] = [];
   const evalFast = (form: FormSpec, tag: string, raw: Uint8Array) => {
     const overhead = pngOverheadBytes(form);
-    const zDef = deflateSync(raw, { level: 7, memLevel: 8, strategy: constants.Z_DEFAULT_STRATEGY });
+    const zDef = deflateSync(raw, { level: 6, memLevel: 8, strategy: constants.Z_DEFAULT_STRATEGY });
     let bestLen = zDef.byteLength;
     let useFiltered = false;
     if (form.bpp === 3) {
-      const zFilt = deflateSync(raw, { level: 7, memLevel: 8, strategy: constants.Z_FILTERED });
+      const zFilt = deflateSync(raw, { level: 6, memLevel: 8, strategy: constants.Z_FILTERED });
       if (zFilt.byteLength < zDef.byteLength * 0.985) {
         bestLen = zFilt.byteLength;
         useFiltered = true;
@@ -435,20 +435,10 @@ function compressOptimalPng(rgba: Uint8Array, width: number, height: number): Ui
   ranked.sort((a, b) => a.scoreBytes - b.scoreBytes);
   const winner = ranked[0];
 
-  const z9Buf = deflateSync(winner.raw, { level: 9, memLevel: 9 });
-  let bestFallback = new Uint8Array(z9Buf.buffer, z9Buf.byteOffset, z9Buf.byteLength);
-  if (winner.form.bpp >= 3) {
-    const z9Filt = deflateSync(winner.raw, { level: 9, memLevel: 9, strategy: constants.Z_FILTERED });
-    if (z9Filt.byteLength < bestFallback.byteLength) {
-      bestFallback = new Uint8Array(z9Filt.buffer, z9Filt.byteOffset, z9Filt.byteLength);
-    }
-  }
-
   const wIn = new Uint8Array(wasm.memory.buffer, wasm.get_in_ptr(), winner.raw.length);
   wIn.set(winner.raw);
   const zopLen = wasm.zopfli_compress_raw(winner.raw.length, winner.form.bpp, width * winner.form.bpp + 1);
-  const wOut = new Uint8Array(wasm.memory.buffer, wasm.get_out_ptr(), zopLen);
-  const bestIdat = zopLen < bestFallback.length ? wOut.slice() : bestFallback;
+  const bestIdat = new Uint8Array(wasm.memory.buffer, wasm.get_out_ptr(), zopLen).slice();
   return buildPng(width, height, winner.form.colourType, winner.form.plte, winner.form.trns, bestIdat);
 }
 
