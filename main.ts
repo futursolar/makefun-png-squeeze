@@ -134,6 +134,8 @@ interface FormSpec {
   trns: Uint8Array | null;
   modes: number[];
   shadowMeta: ShadowMeta | null;
+  preRaw?: Uint8Array;
+  lockedRows?: Uint8Array;
 }
 
 interface HubRamp {
@@ -484,8 +486,50 @@ function buildGreyShadowPlteForms(g: Uint8Array, width: number, height: number, 
       samples[i] = (o >= 0 && hubMap[o][v] >= 0) ? hubMap[o][v] : prim[v];
     }
 
-    // 2-pass 2D ICM refinement strictly on duplicated non-hub pixels
-    for (let pass = 0; pass < 2; pass++) {
+    // Column-Viterbi initialization + 3-pass Isotropic 2D Log-ICM strictly on duplicated non-hub pixels
+    const logTbl = new Float64Array(256);
+    for (let d = 1; d < 256; d++) logTbl[d] = Math.log2(1 + d);
+    let maxMult = 1;
+    for (let v = 0; v < 256; v++) if (slotsOf[v].length > maxMult) maxMult = slotsOf[v].length;
+    if (maxMult > 1 && maxMult <= 12) {
+      const dpPrev = new Float64Array(maxMult);
+      const dpCur = new Float64Array(maxMult);
+      const bt = new Uint8Array(height * maxMult);
+      for (let x = 0; x < width; x++) {
+        const c0 = slotsOf[g[x]];
+        for (let k = 0; k < c0.length; k++) dpPrev[k] = 0;
+        for (let y = 1; y < height; y++) {
+          const cp = slotsOf[g[(y - 1) * width + x]];
+          const cc = slotsOf[g[y * width + x]];
+          if (cp.length === 1 && cc.length === 1) {
+            dpCur[0] = dpPrev[0];
+            bt[y * maxMult] = 0;
+          } else {
+            for (let j = 0; j < cc.length; j++) {
+              let best = 1e18;
+              let bi = 0;
+              const sj = cc[j];
+              for (let i = 0; i < cp.length; i++) {
+                const c = dpPrev[i] + logTbl[Math.abs(sj - cp[i])];
+                if (c < best) { best = c; bi = i; }
+              }
+              dpCur[j] = best;
+              bt[y * maxMult + j] = bi;
+            }
+          }
+          for (let j = 0; j < cc.length; j++) dpPrev[j] = dpCur[j];
+        }
+        const cLast = slotsOf[g[(height - 1) * width + x]];
+        let bk = 0;
+        for (let k = 1; k < cLast.length; k++) if (dpPrev[k] < dpPrev[bk]) bk = k;
+        for (let y = height - 1; y >= 0; y--) {
+          const gv = g[y * width + x];
+          if (isDuplicated[gv]) samples[y * width + x] = slotsOf[gv][bk];
+          if (y > 0) bk = bt[y * maxMult + bk];
+        }
+      }
+    }
+    for (let pass = 0; pass < 3; pass++) {
       for (let y = 0; y < height; y++) {
         const ro = y * width;
         for (let x = 0; x < width; x++) {
@@ -494,7 +538,7 @@ function buildGreyShadowPlteForms(g: Uint8Array, width: number, height: number, 
           if (!isDuplicated[v]) continue;
           const cands = slotsOf[v];
           let bestS = samples[i];
-          let bestCost = 1e9;
+          let bestCost = 1e18;
           const hasL = x > 0;
           const hasR = x + 1 < width;
           const hasU = y > 0;
@@ -506,10 +550,10 @@ function buildGreyShadowPlteForms(g: Uint8Array, width: number, height: number, 
           for (let ci = 0; ci < cands.length; ci++) {
             const s = cands[ci];
             let cost = 0;
-            if (hasL) cost += Math.min(Math.abs(s - sL), 12) * 3;
-            if (hasU) cost += Math.min(Math.abs(s - sU), 12) * 3;
-            if (hasR) cost += Math.min(Math.abs(s - sR), 12) * 2;
-            if (hasD) cost += Math.min(Math.abs(s - sD), 12) * 2;
+            if (hasL) cost += logTbl[Math.abs(s - sL)];
+            if (hasR) cost += logTbl[Math.abs(s - sR)];
+            if (hasU) cost += 1.2 * logTbl[Math.abs(s - sU)];
+            if (hasD) cost += 1.2 * logTbl[Math.abs(s - sD)];
             if (cost < bestCost) { bestCost = cost; bestS = s; }
           }
           samples[i] = bestS;
@@ -589,6 +633,430 @@ function buildGreyShadowPlteForms(g: Uint8Array, width: number, height: number, 
   pushValid(buildFromHubSpecs(multiSpecs, true));
 
   return results;
+}
+
+const DB4_SEQ = [0, 0, 0, 0, 1, 1, 0, 0, 1, 0, 1, 1, 1, 1, 0, 1];
+const DB4_PAT_POS = (() => {
+  const t = new Uint8Array(16);
+  for (let pos = 0; pos < 16; pos++) {
+    t[(DB4_SEQ[pos] << 3) | (DB4_SEQ[(pos + 1) & 15] << 2) | (DB4_SEQ[(pos + 2) & 15] << 1) | DB4_SEQ[(pos + 3) & 15]] = pos;
+  }
+  return t;
+})();
+
+function appendEuler2xChain(plteCol: number[], pairWeights: { u: number; v: number; w: number }[], slotBudget: number): void {
+  const hasEdge = new Set<number>();
+  for (let i = 0; i + 1 < plteCol.length; i++) hasEdge.add(plteCol[i] * 256 + plteCol[i + 1]);
+  const rem = pairWeights.filter((e) => !hasEdge.has(e.u * 256 + e.v));
+  const adj = new Map<number, { u: number; v: number; w: number }[]>();
+  for (const e of rem) {
+    let arr = adj.get(e.u);
+    if (!arr) { arr = []; adj.set(e.u, arr); }
+    arr.push(e);
+  }
+  const used = new Set<number>();
+  while (plteCol.length < slotBudget) {
+    let cur = plteCol.length > 0 ? plteCol[plteCol.length - 1] : -1;
+    while (plteCol.length < slotBudget && cur >= 0) {
+      const list = adj.get(cur);
+      if (!list) break;
+      let pick: { u: number; v: number; w: number } | null = null;
+      for (const e of list) {
+        const k = e.u * 256 + e.v;
+        if (!used.has(k) && !hasEdge.has(k)) { pick = e; break; }
+      }
+      if (!pick) break;
+      used.add(pick.u * 256 + pick.v);
+      hasEdge.add(pick.u * 256 + pick.v);
+      plteCol.push(pick.v);
+      cur = pick.v;
+    }
+    if (plteCol.length + 2 > slotBudget) break;
+    let seed: { u: number; v: number; w: number } | null = null;
+    for (const e of rem) {
+      const k = e.u * 256 + e.v;
+      if (!used.has(k) && !hasEdge.has(k)) { seed = e; break; }
+    }
+    if (!seed) break;
+    used.add(seed.u * 256 + seed.v);
+    hasEdge.add(seed.u * 256 + seed.v);
+    if (plteCol.length > 0) hasEdge.add(plteCol[plteCol.length - 1] * 256 + seed.u);
+    plteCol.push(seed.u, seed.v);
+  }
+}
+
+// Hub-Anchored Overlapped-DB4 4x (Color-Invariant Pre-Switched Sub) + Run-Ordered Eulerian 2x + Solid4 builder
+// for low-color (<= 64 colors) UI / screenshot PNGs. Strictly fail-closed pixel-exact verified!
+function buildScanlineDb4EulerForms(
+  origIdx: Uint8Array,
+  cols: { r: number; g: number; b: number; a: number; word: number; count: number }[],
+  width: number,
+  height: number,
+  nextIdRef: { id: number },
+): FormSpec[] {
+  const nCol = cols.length;
+  if (nCol < 2 || nCol > 64 || height < 8) return [];
+  const n = width * height;
+
+  const order = Array.from({ length: nCol }, (_, i) => i).sort((a, b) => cols[b].count - cols[a].count || cols[a].word - cols[b].word);
+  const remap = new Uint8Array(nCol);
+  for (let i = 0; i < nCol; i++) remap[order[i]] = i;
+  const idx = new Uint8Array(n);
+  for (let i = 0; i < n; i++) idx[i] = remap[origIdx[i]];
+  const palCols = order.map((o) => cols[o]);
+
+  const rTr = new Int32Array(height);
+  const rSame = new Uint8Array(height);
+  for (let y = 0; y < height; y++) {
+    const o = y * width;
+    let tr = 0;
+    for (let x = 1; x < width; x++) if (idx[o + x] !== idx[o + x - 1]) tr++;
+    rTr[y] = tr;
+    if (y > 0) {
+      let s = 1;
+      for (let x = 0; x < width; x++) if (idx[o + x] !== idx[o - width + x]) { s = 0; break; }
+      rSame[y] = s;
+    }
+  }
+  const sortedTr = Array.from(rTr).sort((a, b) => a - b);
+  const autoQuietTr = Math.max(4, Math.min(12, sortedTr[Math.floor(height * 0.25)] + 4));
+
+  const buildOne = (maxM4: number, max2x: number, qTr: number, u4Frac: number, u2Frac: number): FormSpec | null => {
+    const pair4Cnt = new Map<number, number>();
+    const solid4Need = new Int32Array(nCol);
+    if (maxM4 > 0) {
+      for (let y = 0; y < height; ) {
+        if (y + 3 < height && rTr[y] > qTr && !(y > 0 && rSame[y])) {
+          const o0 = y * width, o1 = (y + 1) * width, o2 = (y + 2) * width, o3 = (y + 3) * width;
+          for (let x = 0; x < width; x++) {
+            const a = idx[o0 + x], b = idx[o1 + x], c = idx[o2 + x], d = idx[o3 + x];
+            if (a === b && b === c && c === d) { solid4Need[a]++; continue; }
+            if (x > 0 && a === idx[o0 + x - 1] && b === idx[o1 + x - 1] && c === idx[o2 + x - 1] && d === idx[o3 + x - 1]) continue;
+            let c1 = a, c2 = -1, ok = true;
+            if (b !== c1) c2 = b;
+            if (c !== c1) { if (c2 < 0) c2 = c; else if (c !== c2) ok = false; }
+            if (ok && d !== c1) { if (c2 < 0) c2 = d; else if (d !== c2) ok = false; }
+            if (ok && c2 >= 0) {
+              const lo = c1 < c2 ? c1 : c2;
+              const hi = c1 < c2 ? c2 : c1;
+              const k = lo * 256 + hi;
+              pair4Cnt.set(k, (pair4Cnt.get(k) || 0) + 1);
+            }
+          }
+          y += 4;
+        } else {
+          y++;
+        }
+      }
+    }
+
+    const sortedP4 = Array.from(pair4Cnt.entries()).filter(([, v]) => v >= 15).sort((a, b) => b[1] - a[1] || a[0] - b[0]);
+    const hubW = new Int32Array(nCol);
+    for (let i = 0; i < Math.min(maxM4, sortedP4.length); i++) {
+      const k = sortedP4[i][0];
+      const v = sortedP4[i][1];
+      hubW[k >> 8] += v;
+      hubW[k & 255] += v;
+    }
+
+    const byHub = new Map<number, number[]>();
+    let m4Count = 0;
+    for (const [k] of sortedP4) {
+      if (m4Count >= maxM4) break;
+      const cA = k >> 8;
+      const cB = k & 255;
+      const hub = (hubW[cA] > hubW[cB] || (hubW[cA] === hubW[cB] && cA < cB)) ? cA : cB;
+      const fg = hub === cA ? cB : cA;
+      const trial = new Map<number, number[]>();
+      for (const [h, arr] of byHub) trial.set(h, arr.slice());
+      let hArr = trial.get(hub);
+      if (!hArr) { hArr = []; trial.set(hub, hArr); }
+      hArr.push(fg);
+      let slots = 0;
+      const present = new Set<number>();
+      for (const [h, arr] of trial) {
+        slots += 16 * arr.length + 3;
+        present.add(h);
+        for (const f of arr) present.add(f);
+      }
+      if (slots + (nCol - present.size) <= 256) {
+        byHub.set(hub, hArr);
+        m4Count++;
+      }
+    }
+    if (maxM4 > 0 && m4Count === 0 && max2x === 0) return null;
+
+    const plteCol: number[] = [];
+    const cosetBase = new Map<number, number>();
+    const hubBases = new Map<number, number[]>();
+    const solid4Base = new Int16Array(nCol).fill(-1);
+    const primSlot = new Int16Array(nCol).fill(-1);
+
+    for (const [hub, fgs] of byHub) {
+      const hb: number[] = [];
+      for (const fg of fgs) {
+        const base = plteCol.length;
+        hb.push(base);
+        cosetBase.set(hub * 256 + fg, base);
+        for (let j = 0; j < 16; j++) plteCol.push(DB4_SEQ[j] ? fg : hub);
+        if (primSlot[hub] < 0) primSlot[hub] = base;
+        if (primSlot[fg] < 0) primSlot[fg] = base + DB4_PAT_POS[15];
+        if (solid4Base[fg] < 0) solid4Base[fg] = base + DB4_PAT_POS[15];
+      }
+      plteCol.push(hub, hub, hub);
+      hubBases.set(hub, hb);
+      solid4Base[hub] = hb[0];
+    }
+
+    const missingCount = (): number => {
+      let m = 0;
+      for (let c = 0; c < nCol; c++) if (primSlot[c] < 0) m++;
+      return m;
+    };
+
+    if (m4Count > 0) {
+      const solidOrder = Array.from({ length: nCol }, (_, c) => c)
+        .filter((c) => solid4Base[c] < 0 && solid4Need[c] >= 100)
+        .sort((a, b) => solid4Need[b] - solid4Need[a] || a - b);
+      for (const c of solidOrder) {
+        const remM = missingCount() - (primSlot[c] < 0 ? 1 : 0);
+        if (plteCol.length + 4 + remM <= 256) {
+          const base = plteCol.length;
+          solid4Base[c] = base;
+          if (primSlot[c] < 0) primSlot[c] = base;
+          plteCol.push(c, c, c, c);
+        }
+      }
+    }
+
+    const is4x = new Uint8Array(height);
+    const segs4 = new Set<number>();
+    if (m4Count > 0) {
+      for (let y = 0; y < height; ) {
+        if (y + 3 < height && rTr[y] > qTr && !(y > 0 && rSame[y])) {
+          const o0 = y * width, o1 = (y + 1) * width, o2 = (y + 2) * width, o3 = (y + 3) * width;
+          let cov = 0, uncov = 0;
+          for (let x = 0; x < width; x++) {
+            const a = idx[o0 + x], b = idx[o1 + x], c = idx[o2 + x], d = idx[o3 + x];
+            if (a === b && b === c && c === d) { if (solid4Base[a] < 0) uncov++; continue; }
+            let c1 = a, c2 = -1, ok = true;
+            if (b !== c1) c2 = b;
+            if (c !== c1) { if (c2 < 0) c2 = c; else if (c !== c2) ok = false; }
+            if (ok && d !== c1) { if (c2 < 0) c2 = d; else if (d !== c2) ok = false; }
+            if (ok && c2 >= 0 && (cosetBase.has(c1 * 256 + c2) || cosetBase.has(c2 * 256 + c1))) cov++;
+            else uncov++;
+          }
+          if (cov >= 10 && uncov <= cov * u4Frac) {
+            segs4.add(y);
+            is4x[y] = is4x[y + 1] = is4x[y + 2] = is4x[y + 3] = 1;
+            y += 4;
+            continue;
+          }
+        }
+        y++;
+      }
+    }
+
+    if (max2x > 0) {
+      const bgCnt = new Float64Array(nCol * nCol);
+      for (let y = 0; y + 1 < height; ) {
+        if (is4x[y] || is4x[y + 1] || (y > 0 && rSame[y] && rSame[y + 1]) || rTr[y] <= 1) { y++; continue; }
+        const o0 = y * width, o1 = (y + 1) * width;
+        for (let x = 0; x < width; x++) {
+          const u = idx[o0 + x], v = idx[o1 + x];
+          if (u === v) {
+            if (x === 0 || idx[o0 + x - 1] !== u || idx[o1 + x - 1] !== v) bgCnt[u * nCol + u] += 3.0;
+            bgCnt[u * nCol + u] += 0.1;
+          } else if (x === 0 || idx[o0 + x - 1] !== u || idx[o1 + x - 1] !== v) {
+            bgCnt[u * nCol + v] += 1.0;
+          }
+        }
+        y += 2;
+      }
+      const pw: { u: number; v: number; w: number }[] = [];
+      for (let u = 0; u < nCol; u++) {
+        for (let v = 0; v < nCol; v++) {
+          const wt = bgCnt[u * nCol + v];
+          if (wt >= 2) pw.push({ u, v, w: wt });
+        }
+      }
+      pw.sort((a, b) => b.w - a.w || a.u - b.u || a.v - b.v);
+      const present = new Uint8Array(nCol);
+      for (const c of plteCol) present[c] = 1;
+      let miss = 0;
+      for (let c = 0; c < nCol; c++) if (!present[c]) miss++;
+      appendEuler2xChain(plteCol, pw, Math.min(256 - miss, plteCol.length + max2x));
+      for (let s = 0; s < plteCol.length; s++) if (primSlot[plteCol[s]] < 0) primSlot[plteCol[s]] = s;
+    }
+
+    for (let c = 0; c < nCol; c++) {
+      if (primSlot[c] < 0) { primSlot[c] = plteCol.length; plteCol.push(c); }
+    }
+    if (plteCol.length > 256) return null;
+
+    const pair2Slot = new Int16Array(nCol * nCol).fill(-1);
+    for (let s = 0; s + 1 < plteCol.length; s++) {
+      const k = plteCol[s] * nCol + plteCol[s + 1];
+      if (pair2Slot[k] < 0) pair2Slot[k] = s;
+    }
+
+    const segs: { y: number; h: number }[] = [];
+    let n4 = 0, n2 = 0;
+    for (let y = 0; y < height; ) {
+      if (segs4.has(y)) { segs.push({ y, h: 4 }); n4++; y += 4; continue; }
+      if (max2x > 0 && y + 1 < height && !is4x[y + 1] && !(y > 0 && rSame[y]) && !rSame[y + 1] && (rTr[y] > qTr || rTr[y + 1] > qTr)) {
+        const o0 = y * width, o1 = (y + 1) * width;
+        let cov2 = 0, uncov2 = 0, sUncov = 0;
+        for (let x = 0; x < width; x++) {
+          const a = idx[o0 + x], b = idx[o1 + x];
+          if (pair2Slot[a * nCol + b] >= 0) { if (a !== b) cov2++; }
+          else { if (a === b) sUncov++; else uncov2++; }
+        }
+        if (cov2 >= 6 && uncov2 <= cov2 * u2Frac && sUncov <= 25) { segs.push({ y, h: 2 }); n2++; y += 2; continue; }
+      }
+      segs.push({ y, h: 1 });
+      y++;
+    }
+    if (n4 === 0 && n2 === 0) return null;
+
+    const samples = new Uint8Array(n);
+    const ftypes = new Uint8Array(height);
+    const lockedRows = new Uint8Array(height);
+
+    for (const seg of segs) {
+      const y = seg.y;
+      if (seg.h === 1) {
+        const o = y * width;
+        if (y > 0 && rSame[y]) {
+          samples.set(samples.subarray(o - width, o), o);
+          ftypes[y] = 2;
+          lockedRows[y] = 1;
+        } else {
+          for (let x = 0; x < width; x++) samples[o + x] = primSlot[idx[o + x]];
+          ftypes[y] = 0;
+        }
+      } else if (seg.h === 2) {
+        const o0 = y * width, o1 = (y + 1) * width;
+        for (let x = 0; x < width; x++) {
+          const a = idx[o0 + x], b = idx[o1 + x];
+          const s = pair2Slot[a * nCol + b];
+          if (s >= 0) { samples[o0 + x] = s; samples[o1 + x] = s + 1; }
+          else { samples[o0 + x] = primSlot[a]; samples[o1 + x] = primSlot[b]; }
+        }
+        ftypes[y] = 0;
+        ftypes[y + 1] = 2;
+        lockedRows[y + 1] = 1;
+      } else {
+        const o0 = y * width, o1 = (y + 1) * width, o2 = (y + 2) * width, o3 = (y + 3) * width;
+        const colBase = new Int16Array(width).fill(-1);
+        const colPos = new Uint8Array(width);
+        const colHub = new Int16Array(width).fill(-1);
+        for (let x = 0; x < width; x++) {
+          const a = idx[o0 + x], b = idx[o1 + x], c = idx[o2 + x], d = idx[o3 + x];
+          if (a === b && b === c && c === d) { if (hubBases.has(a)) colHub[x] = a; continue; }
+          let c1 = a, c2 = -1, ok = true;
+          if (b !== c1) c2 = b;
+          if (c !== c1) { if (c2 < 0) c2 = c; else if (c !== c2) ok = false; }
+          if (ok && d !== c1) { if (c2 < 0) c2 = d; else if (d !== c2) ok = false; }
+          if (ok && c2 >= 0) {
+            let base = cosetBase.get(c1 * 256 + c2);
+            let fg = c2;
+            if (base === undefined) { base = cosetBase.get(c2 * 256 + c1); fg = c1; }
+            if (base !== undefined) {
+              const pat = ((a === fg ? 1 : 0) << 3) | ((b === fg ? 1 : 0) << 2) | ((c === fg ? 1 : 0) << 1) | (d === fg ? 1 : 0);
+              colBase[x] = base;
+              colPos[x] = DB4_PAT_POS[pat];
+            }
+          }
+        }
+        const nextBaseArr = new Int16Array(width).fill(-1);
+        let nb = -1;
+        for (let x = width - 1; x >= 0; x--) {
+          if (colBase[x] >= 0) nb = colBase[x];
+          else if (colHub[x] < 0) nb = -1;
+          else nextBaseArr[x] = nb;
+        }
+        let curBase = -1;
+        for (let x = 0; x < width; x++) {
+          if (colBase[x] >= 0) {
+            const s = colBase[x] + colPos[x];
+            samples[o0 + x] = s; samples[o1 + x] = s + 1; samples[o2 + x] = s + 2; samples[o3 + x] = s + 3;
+            curBase = colBase[x];
+          } else if (colHub[x] >= 0) {
+            const hb = hubBases.get(colHub[x])!;
+            const nb2 = nextBaseArr[x];
+            let useBase = (curBase >= 0 && hb.includes(curBase)) ? curBase : hb[0];
+            if (x + 1 < width && colBase[x + 1] >= 0 && hb.includes(colBase[x + 1])) useBase = colBase[x + 1];
+            else if (curBase < 0 && nb2 >= 0 && hb.includes(nb2)) useBase = nb2;
+            samples[o0 + x] = useBase; samples[o1 + x] = useBase + 1; samples[o2 + x] = useBase + 2; samples[o3 + x] = useBase + 3;
+            curBase = useBase;
+          } else {
+            const a = idx[o0 + x], b = idx[o1 + x], c = idx[o2 + x], d = idx[o3 + x];
+            if (a === b && b === c && c === d && solid4Base[a] >= 0) {
+              const s = solid4Base[a];
+              samples[o0 + x] = s; samples[o1 + x] = s + 1; samples[o2 + x] = s + 2; samples[o3 + x] = s + 3;
+            } else {
+              samples[o0 + x] = primSlot[a]; samples[o1 + x] = primSlot[b];
+              samples[o2 + x] = primSlot[c]; samples[o3 + x] = primSlot[d];
+            }
+            curBase = -1;
+          }
+        }
+        ftypes[y] = 1;
+        ftypes[y + 1] = 2; ftypes[y + 2] = 2; ftypes[y + 3] = 2;
+        lockedRows[y + 1] = 1; lockedRows[y + 2] = 1; lockedRows[y + 3] = 1;
+      }
+    }
+
+    // Fail-closed lossless pixel invariant check
+    for (let i = 0; i < n; i++) {
+      if (plteCol[samples[i]] !== idx[i]) return null;
+    }
+
+    const plteBytes = new Uint8Array(plteCol.length * 3);
+    let trnsLen = 0;
+    for (let p = 0; p < plteCol.length; p++) {
+      const c = palCols[plteCol[p]];
+      plteBytes[p * 3] = c.r;
+      plteBytes[p * 3 + 1] = c.g;
+      plteBytes[p * 3 + 2] = c.b;
+      if (c.a !== 255) trnsLen = p + 1;
+    }
+    const trns = trnsLen === 0 ? null : Uint8Array.from({ length: trnsLen }, (_, p) => palCols[plteCol[p]].a);
+
+    const rb = width + 1;
+    const preRaw = new Uint8Array(height * rb);
+    for (let y = 0; y < height; y++) {
+      preRaw[y * rb] = ftypes[y];
+      filterRowInto(
+        ftypes[y],
+        samples.subarray(y * width, (y + 1) * width),
+        y > 0 ? samples.subarray((y - 1) * width, y * width) : null,
+        1,
+        preRaw.subarray(y * rb + 1, (y + 1) * rb),
+      );
+    }
+
+    return {
+      id: nextIdRef.id++,
+      colourType: 3,
+      bpp: 1,
+      samples,
+      plte: plteBytes,
+      trns,
+      modes: [],
+      shadowMeta: null,
+      preRaw,
+      lockedRows,
+    };
+  };
+
+  const out: FormSpec[] = [];
+  const pushValid = (f: FormSpec | null) => { if (f) out.push(f); };
+  pushValid(buildOne(12, 0, autoQuietTr, 0.15, 0.08));
+  pushValid(buildOne(10, 60, Math.min(4, autoQuietTr), 0.15, 0.20));
+  pushValid(buildOne(0, 180, 1, 0.15, 0.15));
+  return out;
 }
 
 function buildForms(rgba: Uint8Array, width: number, height: number): FormSpec[] {
@@ -678,6 +1146,11 @@ function buildForms(rgba: Uint8Array, width: number, height: number): FormSpec[]
     const wOut = new Uint8Array(wasm.memory.buffer, wasm.get_out_ptr(), cols.length);
     const tspOrder = Array.from(wOut);
     forms.push(makePalForm(tspOrder, [0, 1, 2, 4]));
+
+    if (cols.length >= 2 && cols.length <= 64) {
+      const scanForms = buildScanlineDb4EulerForms(origIdx, cols, width, height, nextIdRef);
+      for (const sf of scanForms) forms.push(sf);
+    }
   }
 
   let tKey = -1;
@@ -710,6 +1183,12 @@ function buildForms(rgba: Uint8Array, width: number, height: number): FormSpec[]
       if (opaque && !over256) {
         const shadowForms = buildGreyShadowPlteForms(samples, width, height, nextIdRef);
         for (const sf of shadowForms) forms.push(sf);
+        if (cols.length >= 2 && cols.length <= 64) {
+          const origIdx = new Uint8Array(n);
+          for (let i = 0; i < n; i++) origIdx[i] = map.get(u32[i])!;
+          const scanForms = buildScanlineDb4EulerForms(origIdx, cols, width, height, nextIdRef);
+          for (const sf of scanForms) forms.push(sf);
+        }
       }
     } else {
       const samples = new Uint8Array(n * 2);
@@ -796,6 +1275,188 @@ function applyShadowF0Revert(form: FormSpec, rawIn: Uint8Array, width: number, h
   return out;
 }
 
+// Polish ONLY unlocked non-follower rows of a pre-filtered DB4/Eulerian-2x candidate
+function polishLockedRows(samples: Uint8Array, rawIn: Uint8Array, lockedRows: Uint8Array, width: number, height: number): Uint8Array {
+  const rb = width + 1;
+  const raw = rawIn.slice();
+  const ftypes = new Uint8Array(height);
+  for (let y = 0; y < height; y++) ftypes[y] = raw[y * rb];
+  const rebuildRow = (y: number, t: number) => {
+    raw[y * rb] = t;
+    filterRowInto(t, samples.subarray(y * width, (y + 1) * width), y > 0 ? samples.subarray((y - 1) * width, y * width) : null, 1, raw.subarray(y * rb + 1, (y + 1) * rb));
+  };
+  for (const bh of [16, 4]) {
+    for (let y0 = 0; y0 < height; y0 += bh) {
+      const y1 = Math.min(height, y0 + bh);
+      let anyUnlocked = false;
+      for (let y = y0; y < y1; y++) if (!lockedRows[y]) { anyUnlocked = true; break; }
+      if (!anyUnlocked) continue;
+      const w0 = Math.max(0, y0 - 8);
+      const w1 = Math.min(height, y1 + 4);
+      const dict = raw.subarray(Math.max(0, w0 * rb - 32768), w0 * rb);
+      const opts = dict.length > 0 ? { level: 6, memLevel: 8, dictionary: dict } : { level: 6, memLevel: 8 };
+      const saved = ftypes.slice(y0, y1);
+      let bestL = deflateSync(raw.subarray(w0 * rb, w1 * rb), opts).byteLength;
+      let bestT = -1;
+      for (const t of [0, 1, 2, 4]) {
+        let changed = false;
+        for (let y = y0; y < y1; y++) {
+          if (!lockedRows[y] && saved[y - y0] !== t) { rebuildRow(y, t); changed = true; }
+        }
+        if (!changed) continue;
+        const l = deflateSync(raw.subarray(w0 * rb, w1 * rb), opts).byteLength;
+        if (l < bestL) { bestL = l; bestT = t; }
+        for (let y = y0; y < y1; y++) if (!lockedRows[y]) rebuildRow(y, saved[y - y0]);
+      }
+      if (bestT >= 0) {
+        for (let y = y0; y < y1; y++) if (!lockedRows[y]) { ftypes[y] = bestT; rebuildRow(y, bestT); }
+      }
+    }
+  }
+  return raw;
+}
+
+// Dictionary-Conditioned Centered-L6 Viterbi + Exact 1-Row Boundary Slide + Whole-Run Re-Typing!
+// Eliminates fixed 60/20 grid boundary trapping across mixed photo/caption/UI screenshots in ~1.2s.
+function dictViterbiFilter(samples: Uint8Array, width: number, height: number, bpp: number, groupH = 4, pen = 35): Uint8Array {
+  const stride = width * bpp;
+  const rb = stride + 1;
+  const fraw = Array.from({ length: 5 }, () => new Uint8Array(height * rb));
+  for (let t = 0; t < 5; t++) {
+    for (let y = 0; y < height; y++) {
+      fraw[t][y * rb] = t;
+      filterRowInto(
+        t,
+        samples.subarray(y * stride, (y + 1) * stride),
+        y > 0 ? samples.subarray((y - 1) * stride, y * stride) : null,
+        bpp,
+        fraw[t].subarray(y * rb + 1, (y + 1) * rb),
+      );
+    }
+  }
+  const nG = Math.ceil(height / groupH);
+  const cost = Array.from({ length: nG }, () => new Float64Array(5));
+  const dictCap = 24576;
+  for (let g = 0; g < nG; g++) {
+    const y0 = g * groupH;
+    const y1 = Math.min(height, y0 + groupH);
+    const b0 = y0 * rb;
+    const b1 = y1 * rb;
+    const d0 = Math.max(0, b0 - dictCap);
+    for (let t = 0; t < 5; t++) {
+      const sl = fraw[t].subarray(b0, b1);
+      const dict = fraw[t].subarray(d0, b0);
+      const oD = dict.length > 0 ? { level: 6, memLevel: 8, dictionary: dict } : { level: 6, memLevel: 8 };
+      let c = deflateSync(sl, oD).byteLength;
+      if (bpp >= 3 && t > 0 && c > (b1 - b0) * 0.16) {
+        const oF = dict.length > 0
+          ? { level: 6, memLevel: 8, strategy: constants.Z_FILTERED, dictionary: dict }
+          : { level: 6, memLevel: 8, strategy: constants.Z_FILTERED };
+        const cf = deflateSync(sl, oF).byteLength;
+        if (cf < c) c = cf;
+      }
+      cost[g][t] = c;
+    }
+  }
+
+  const dp = Array.from({ length: nG }, () => new Float64Array(5).fill(1e18));
+  const prev = Array.from({ length: nG }, () => new Int8Array(5));
+  for (let t = 0; t < 5; t++) dp[0][t] = cost[0][t];
+  for (let g = 1; g < nG; g++) {
+    for (let t = 0; t < 5; t++) {
+      let best = 1e18;
+      let bp = 0;
+      for (let pt = 0; pt < 5; pt++) {
+        const c = dp[g - 1][pt] + cost[g][t] + (pt === t ? 0 : pen);
+        if (c < best) { best = c; bp = pt; }
+      }
+      dp[g][t] = best;
+      prev[g][t] = bp;
+    }
+  }
+  let bt = 0;
+  for (let t = 1; t < 5; t++) if (dp[nG - 1][t] < dp[nG - 1][bt]) bt = t;
+  const ftype = new Uint8Array(height);
+  for (let g = nG - 1; g >= 0; g--) {
+    const y0 = g * groupH;
+    const y1 = Math.min(height, y0 + groupH);
+    for (let y = y0; y < y1; y++) ftype[y] = bt;
+    bt = prev[g][bt];
+  }
+
+  const raw = new Uint8Array(height * rb);
+  const putRows = (y0: number, y1: number, t: number) => {
+    for (let y = y0; y < y1; y++) {
+      ftype[y] = t;
+      raw.set(fraw[t].subarray(y * rb, (y + 1) * rb), y * rb);
+    }
+  };
+  for (let y = 0; y < height; y++) raw.set(fraw[ftype[y]].subarray(y * rb, (y + 1) * rb), y * rb);
+
+  const evalWin = (w0: number, w1: number): number => {
+    const sl = raw.subarray(w0 * rb, w1 * rb);
+    const d0 = Math.max(0, w0 * rb - 32768);
+    const dict = raw.subarray(d0, w0 * rb);
+    const oD = dict.length > 0 ? { level: 6, memLevel: 8, dictionary: dict } : { level: 6, memLevel: 8 };
+    const cD = deflateSync(sl, oD).byteLength;
+    if (bpp < 3 || cD <= sl.byteLength * 0.16) return cD;
+    const oF = dict.length > 0
+      ? { level: 6, memLevel: 8, strategy: constants.Z_FILTERED, dictionary: dict }
+      : { level: 6, memLevel: 8, strategy: constants.Z_FILTERED };
+    return Math.min(cD, deflateSync(sl, oF).byteLength);
+  };
+
+  for (let pass = 0; pass < 2; pass++) {
+    const runs: { y0: number; y1: number; t: number }[] = [];
+    let y0 = 0;
+    for (let y = 1; y <= height; y++) {
+      if (y === height || ftype[y] !== ftype[y0]) {
+        runs.push({ y0, y1: y, t: ftype[y0] });
+        y0 = y;
+      }
+    }
+    for (let i = 0; i + 1 < runs.length; i++) {
+      const a = runs[i];
+      const b = runs[i + 1];
+      const cut = a.y1;
+      const lo = Math.max(a.y0 + 1, cut - groupH);
+      const hi = Math.min(b.y1 - 1, cut + groupH);
+      if (hi <= lo) continue;
+      const w0 = Math.max(0, lo - 4);
+      const w1 = Math.min(height, hi + 4);
+      let bestCut = cut;
+      let bestC = evalWin(w0, w1);
+      for (let c = lo; c <= hi; c++) {
+        if (c === cut) continue;
+        putRows(lo, c, a.t);
+        putRows(c, hi, b.t);
+        const sc = evalWin(w0, w1);
+        if (sc < bestC) { bestC = sc; bestCut = c; }
+      }
+      putRows(lo, bestCut, a.t);
+      putRows(bestCut, hi, b.t);
+      a.y1 = bestCut;
+      b.y0 = bestCut;
+    }
+    for (const r of runs) {
+      if (r.y1 <= r.y0) continue;
+      const w0 = Math.max(0, r.y0 - 4);
+      const w1 = Math.min(height, r.y1 + 4);
+      let bestT = r.t;
+      let bestC = evalWin(w0, w1);
+      for (let t = 0; t < 5; t++) {
+        if (t === r.t) continue;
+        putRows(r.y0, r.y1, t);
+        const sc = evalWin(w0, w1);
+        if (sc < bestC) { bestC = sc; bestT = t; }
+      }
+      putRows(r.y0, r.y1, bestT);
+      r.t = bestT;
+    }
+  }
+  return raw;
+}
+
 function coarseBandPass(samples: Uint8Array, rawIn: Uint8Array, width: number, height: number, bpp: number, useFiltered: boolean, _effortScale: number): Uint8Array {
   const raw = rawIn.slice();
   const stride = width * bpp;
@@ -859,6 +1520,11 @@ function compressOptimalPng(rgba: Uint8Array, width: number, height: number, cum
 
   for (const form of forms) {
     const overhead = pngOverheadBytes(form);
+    if (form.preRaw) {
+      const estIdat = deflateSync(form.preRaw, { level: 3, memLevel: 8 }).byteLength;
+      screened.push({ form, mode: 99, raw: form.preRaw, estTotal: overhead + estIdat });
+      continue;
+    }
     const wWork = new Uint8Array(wasm.memory.buffer, wasm.get_work_ptr(), form.samples.length);
     wWork.set(form.samples);
 
@@ -872,12 +1538,19 @@ function compressOptimalPng(rgba: Uint8Array, width: number, height: number, cum
 
   screened.sort((a, b) => a.estTotal - b.estTotal);
 
-  // Run adaptive mode 7 ONLY on top 2 distinct forms (primary winner + best alternate colourType/Shadow-PLTE)
-  const m7Forms: FormSpec[] = [screened[0].form];
-  const altFormCand = screened.find(
-    (s) => s.form.id !== m7Forms[0].id && (s.form.colourType !== m7Forms[0].colourType || (s.form.shadowMeta !== null) !== (m7Forms[0].shadowMeta !== null)),
-  );
-  if (altFormCand) m7Forms.push(altFormCand.form);
+  // Run adaptive mode 7 ONLY on top 2 distinct standard (non-preRaw) forms
+  const m7Forms: FormSpec[] = [];
+  const firstStd = screened.find((s) => s.form.preRaw === undefined);
+  if (firstStd) {
+    m7Forms.push(firstStd.form);
+    const altFormCand = screened.find(
+      (s) =>
+        s.form.preRaw === undefined &&
+        s.form.id !== firstStd.form.id &&
+        (s.form.colourType !== firstStd.form.colourType || (s.form.shadowMeta !== null) !== (firstStd.form.shadowMeta !== null)),
+    );
+    if (altFormCand) m7Forms.push(altFormCand.form);
+  }
   for (const form of m7Forms) {
     const overhead = pngOverheadBytes(form);
     const wWork = new Uint8Array(wasm.memory.buffer, wasm.get_work_ptr(), form.samples.length);
@@ -900,6 +1573,12 @@ function compressOptimalPng(rgba: Uint8Array, width: number, height: number, cum
   const topCt = preFinalists[0].form.colourType;
   addPre(screened.find((s) => s.form.colourType !== topCt));
   addPre(screened.find((s) => s.form.shadowMeta !== null));
+  // Always evaluate top 2 DB4/Eulerian-2x preRaw candidates AND top standard candidate head-to-head!
+  let addedPreRaw = 0;
+  for (const s of screened) {
+    if (s.form.preRaw !== undefined && addedPreRaw < 2) { addPre(s); addedPreRaw++; }
+  }
+  addPre(screened.find((s) => s.form.preRaw === undefined));
 
   interface RankedCand {
     form: FormSpec;
@@ -936,12 +1615,12 @@ function compressOptimalPng(rgba: Uint8Array, width: number, height: number, cum
   const imgWork = topSeed.raw.length + topSeed.scoreBytes * 16;
   const projectedRaw = cumRef.raw + topSeed.raw.length;
   const projectedWork = cumRef.work + imgWork;
-  let effortScale = (projectedRaw > 19_000_000 || projectedWork > 31_500_000)
+  let effortScale = (projectedRaw > 18_500_000 || projectedWork > 31_000_000)
     ? 2
-    : (projectedRaw > 16_800_000 || projectedWork > 26_500_000)
+    : (projectedRaw > 16_700_000 || projectedWork > 26_200_000)
       ? 1
       : 0;
-  // High-entropy mega-images (> 200KB compressed) get capped at effortScale >= 1 so dense noisy blind sets stay well below 60s!
+  // High-entropy mega-images (> 200KB compressed) get capped deterministically so dense noisy blind sets stay well below 60s!
   if (topSeed.scoreBytes > 200_000 && effortScale < 1) {
     effortScale = 1;
   }
@@ -951,6 +1630,13 @@ function compressOptimalPng(rgba: Uint8Array, width: number, height: number, cum
   const refineCandidate = (seed: RankedCand, allowDual: boolean) => {
     const form = seed.form;
     const bpp = form.bpp;
+    if (form.preRaw && form.lockedRows) {
+      if (effortScale < 2) {
+        const polRaw = polishLockedRows(form.samples, seed.raw, form.lockedRows, width, height);
+        refinedPool.push(evalFast(form, `${seed.tag}_lpol`, polRaw));
+      }
+      return;
+    }
     const isTinyPal = form.colourType === 3 && form.shadowMeta === null && seed.scoreBytes < 20000;
 
     // Path A: Native WASM Dual-Model (min(LZ77, Basin-1 LitRLE)) multi-scale band optimizer
@@ -971,11 +1657,16 @@ function compressOptimalPng(rgba: Uint8Array, width: number, height: number, cum
       }
     }
 
-    // Path B: Zlib context coarseBandPass + WASM polish_raw_filters (skipped on effortScale >= 2, mega-photos, or tiny palettes)
-    if (!isTinyPal && effortScale < 2 && seed.scoreBytes <= 200_000) {
+    // Path B: Dictionary-Conditioned Centered-L6 Viterbi + Exact Boundary Slide + Whole-Run Re-Typing (for bpp >= 3)
+    // OR Zlib coarseBandPass (for bpp === 1 greyscale/Shadow-PLTE) + WASM polish_raw_filters!
+    if (!isTinyPal && effortScale < 2 && seed.scoreBytes <= 220_000) {
       let cbBest = seed;
-      // Skip redundant Zlib coarseBandPass if dual already slashed > 1.5% off seed
-      if (!dualBest || dualBest.scoreBytes >= seed.scoreBytes * 0.985) {
+      if (bpp >= 3) {
+        const vitPen = seed.scoreBytes > 80_000 ? 55 : 45;
+        const vitRaw = dictViterbiFilter(form.samples, width, height, bpp, 4, vitPen);
+        cbBest = evalFast(form, `${seed.tag}_dvit`, vitRaw);
+        refinedPool.push(cbBest);
+      } else if (!dualBest || dualBest.scoreBytes >= seed.scoreBytes * 0.985) {
         const cbRaw = coarseBandPass(form.samples, seed.raw, width, height, bpp, seed.useFiltered, effortScale);
         cbBest = evalFast(form, `${seed.tag}_cb`, cbRaw);
         refinedPool.push(cbBest);
@@ -990,53 +1681,73 @@ function compressOptimalPng(rgba: Uint8Array, width: number, height: number, cum
 
       let fineSeed = cbBest.scoreBytes < seed.scoreBytes ? cbBest : seed;
       if (dualBest && dualBest.scoreBytes < fineSeed.scoreBytes) fineSeed = dualBest;
-      new Uint8Array(wasm.memory.buffer, wasm.get_work_ptr(), form.samples.length).set(form.samples);
-      new Uint8Array(wasm.memory.buffer, wasm.get_in_ptr(), fineSeed.raw.length).set(fineSeed.raw);
-      const polLen = wasm.polish_raw_filters(width, height, bpp);
-      const polRaw = new Uint8Array(wasm.memory.buffer, wasm.get_out_ptr(), polLen).slice();
-      const polCand = evalFast(form, `${fineSeed.tag}_pol`, polRaw);
-      refinedPool.push(polCand);
+      // Skip polish_raw_filters on smooth bpp>=3 photos when dvit already found clean panel runs (LZ77-only polish can fragment smooth Basin-1 panels!)
+      if (bpp === 1 || !fineSeed.tag.includes('_dvit') || fineSeed.scoreBytes < 95_000) {
+        new Uint8Array(wasm.memory.buffer, wasm.get_work_ptr(), form.samples.length).set(form.samples);
+        new Uint8Array(wasm.memory.buffer, wasm.get_in_ptr(), fineSeed.raw.length).set(fineSeed.raw);
+        const polLen = wasm.polish_raw_filters(width, height, bpp);
+        const polRaw = new Uint8Array(wasm.memory.buffer, wasm.get_out_ptr(), polLen).slice();
+        const polCand = evalFast(form, `${fineSeed.tag}_pol`, polRaw);
+        refinedPool.push(polCand);
 
-      const polRev = applyShadowF0Revert(form, polRaw, width, height);
-      if (polRev) refinedPool.push(evalFast(form, `${fineSeed.tag}_pol_f0r`, polRev));
+        const polRev = applyShadowF0Revert(form, polRaw, width, height);
+        if (polRev) refinedPool.push(evalFast(form, `${fineSeed.tag}_pol_f0r`, polRev));
+      }
     }
   };
 
   refineCandidate(topSeed, true);
 
-  // If a runner-up of a distinct form (e.g. Shadow-PLTE vs Type 0) is within 2.5%, refine it too!
+  // Also refine best alternate distinct form (e.g., DB4/Eulerian-2x vs standard palette, or Shadow-PLTE vs Type 0)
   const altRunner = ranked.find(
     (c) =>
       c.form.id !== topSeed.form.id &&
-      (c.form.colourType !== topSeed.form.colourType || (c.form.shadowMeta !== null) !== (topSeed.form.shadowMeta !== null)) &&
-      c.scoreBytes <= topSeed.scoreBytes * 1.025,
+      (c.form.colourType !== topSeed.form.colourType ||
+        (c.form.shadowMeta !== null) !== (topSeed.form.shadowMeta !== null) ||
+        (c.form.preRaw !== undefined) !== (topSeed.form.preRaw !== undefined)) &&
+      c.scoreBytes <= topSeed.scoreBytes * ((c.form.preRaw !== undefined || topSeed.form.preRaw !== undefined) ? 1.12 : 1.025),
   );
   if (altRunner && effortScale < 2) {
     refinedPool.push(altRunner);
     refineCandidate(altRunner, altRunner.form.bpp === 1);
   }
+  // If we have a second distinct preRaw candidate (e.g., Eulerian 2x vs DB4 4x) within 10%, include it in refinedPool too!
+  for (const c of ranked) {
+    if (c.form.preRaw !== undefined && c !== topSeed && c !== altRunner && c.scoreBytes <= topSeed.scoreBytes * 1.10) {
+      refinedPool.push(c);
+    }
+  }
 
-  // Finalist ranking with fast zlib level-7 (+ Z_FILTERED for bpp >= 3) on top 3 distinct refined candidates!
+  // Finalist ranking using native WASM Dual-Model (min(LZ77, LitRLE) per block) estimator!
+  // Deduplicate exact raw buffers and prune clearly non-competitive candidates to save CPU!
   refinedPool.sort((a, b) => a.scoreBytes - b.scoreBytes);
+  const bestScoreBytes = refinedPool[0].scoreBytes;
   const evalQueue: RankedCand[] = [];
   const addEq = (c: RankedCand | undefined) => {
-    if (c && !evalQueue.includes(c)) evalQueue.push(c);
+    if (!c || evalQueue.length >= 3) return;
+    const tol = (c.form.preRaw !== undefined || refinedPool[0].form.preRaw !== undefined) ? 1.08 : 1.022;
+    if (c.scoreBytes > bestScoreBytes * tol) return;
+    for (const ex of evalQueue) {
+      if (ex === c) return;
+      if (ex.form.id === c.form.id && ex.raw.byteLength === c.raw.byteLength && Buffer.compare(ex.raw, c.raw) === 0) return;
+    }
+    evalQueue.push(c);
   };
-  for (let i = 0; i < Math.min(3, refinedPool.length); i++) addEq(refinedPool[i]);
+  for (let i = 0; i < refinedPool.length && evalQueue.length < 2; i++) addEq(refinedPool[i]);
+  addEq(refinedPool.find((c) => c.tag.includes('_dvit')));
   addEq(refinedPool.find((c) => c.tag.includes('_dual')));
+  addEq(refinedPool.find((c) => c.form.preRaw !== undefined));
+  addEq(refinedPool.find((c) => c.form.preRaw === undefined));
 
   let winner = evalQueue[0];
-  if (evalQueue.length > 1) {
-    let winnerZ6 = Number.MAX_SAFE_INTEGER;
+  if (evalQueue.length > 1 && effortScale < 2) {
+    let bestEst = Number.MAX_SAFE_INTEGER;
     for (const c of evalQueue) {
       const oh = pngOverheadBytes(c.form);
-      let bestL = deflateSync(c.raw, { level: 6, memLevel: 8, strategy: constants.Z_DEFAULT_STRATEGY }).byteLength;
-      if (c.form.bpp >= 3 && bestL >= 70000) {
-        const fL = deflateSync(c.raw, { level: 6, memLevel: 8, strategy: constants.Z_FILTERED }).byteLength;
-        if (fL < bestL) bestL = fL;
-      }
-      if (oh + bestL < winnerZ6) {
-        winnerZ6 = oh + bestL;
+      new Uint8Array(wasm.memory.buffer, wasm.get_in_ptr(), c.raw.length).set(c.raw);
+      const estIdat = wasm.estimate_raw_bytes(c.raw.length, c.form.bpp, width * c.form.bpp + 1);
+      if (oh + estIdat < bestEst) {
+        bestEst = oh + estIdat;
         winner = c;
       }
     }

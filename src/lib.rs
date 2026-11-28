@@ -61,6 +61,7 @@ static mut BLOCK_SCRATCH: [u8; MAX_BLOCK + 2048] = [0; MAX_BLOCK + 2048];
 static mut ADJ_MAT: [u32; 256 * 256] = [0; 256 * 256];
 static mut SPLIT_BLK_LL: [[u32; 286]; MAX_BLOCKS_CAP] = [[0; 286]; MAX_BLOCKS_CAP];
 static mut SPLIT_BLK_DD: [[u32; 30]; MAX_BLOCKS_CAP] = [[0; 30]; MAX_BLOCKS_CAP];
+static mut SPLIT_BLK_LR_LL: [[u32; 286]; MAX_BLOCKS_CAP] = [[0; 286]; MAX_BLOCKS_CAP];
 
 #[no_mangle]
 pub unsafe extern "C" fn get_in_ptr() -> *mut u8 {
@@ -1857,6 +1858,9 @@ unsafe fn count_gl_range(start_tok: usize, end_tok: usize, ll: &mut [u32; 286], 
 }
 
 unsafe fn split_blocks_lz(
+    raw: &[u8],
+    bpp: usize,
+    stride_plus_1: usize,
     n_tok: usize,
     raw_len: usize,
     max_blocks: usize,
@@ -1877,36 +1881,151 @@ unsafe fn split_blocks_lz(
         return out_n;
     }
 
-    // Bottom-Up Greedy Block Merging starting from fine atomic chunks (up to 64)!
-    // Solves periodic-region traps (e.g. [photo][caption][photo][caption]) that top-down bisection misses!
+    // Bottom-Up Greedy Block Merging starting from filter-run-aligned + uniform atomic chunks (up to 64)!
+    // Aligns block cuts to PNG filter transitions (e.g. f0 UI captions vs f4 photo panels) and evaluates
+    // Dual-Basin cost min(LZ77, LitRLE) for bpp>=3 so photo/UI boundaries never cross-contaminate!
     const N_ATOMS_MAX: usize = 64;
-    let target_atoms = core::cmp::min(N_ATOMS_MAX, core::cmp::max(1, n_tok / 600));
+    let tok_byte = |ti: usize| -> usize {
+        if ti >= n_tok { raw_len } else { gl_pos[ti] as usize }
+    };
+
+    let mut raw_cuts = [0usize; 96];
+    let mut n_cuts = 0usize;
+    raw_cuts[n_cuts] = 0;
+    n_cuts += 1;
+
+    // 1. Seed cuts at significant PNG filter-type transitions (run >= 6 rows)
+    if stride_plus_1 >= 2 && raw_len >= stride_plus_1 * 8 {
+        let height = raw_len / stride_plus_1;
+        let mut run_start = 0usize;
+        let mut prev_ft = raw[0];
+        let mut ft_cuts = 0usize;
+        for y in 1..=height {
+            let ft = if y < height { raw[y * stride_plus_1] } else { 255 };
+            if ft != prev_ft {
+                let run_len = y - run_start;
+                if y < height && run_len >= 6 && ft_cuts < 20 && n_cuts + 1 < 96 {
+                    let target_b = y * stride_plus_1;
+                    let mut lo = 0usize;
+                    let mut hi = n_tok;
+                    while lo < hi {
+                        let mid = (lo + hi) >> 1;
+                        if (gl_pos[mid] as usize) < target_b {
+                            lo = mid + 1;
+                        } else {
+                            hi = mid;
+                        }
+                    }
+                    if lo > 0 && lo < n_tok {
+                        raw_cuts[n_cuts] = lo;
+                        n_cuts += 1;
+                        ft_cuts += 1;
+                    }
+                }
+                run_start = y;
+                prev_ft = ft;
+            }
+        }
+    }
+
+    // 2. Add uniform token grid cuts up to remaining atom budget
+    let rem_cap = N_ATOMS_MAX.saturating_sub(n_cuts);
+    let target_uniform = core::cmp::min(rem_cap.max(24), core::cmp::max(1, n_tok / 600));
+    for k in 1..target_uniform {
+        if n_cuts + 1 >= 96 {
+            break;
+        }
+        raw_cuts[n_cuts] = (n_tok * k) / target_uniform;
+        n_cuts += 1;
+    }
+    raw_cuts[n_cuts] = n_tok;
+    n_cuts += 1;
+
+    // Insertion sort cuts
+    for i in 1..n_cuts {
+        let v = raw_cuts[i];
+        let mut j = i;
+        while j > 0 && raw_cuts[j - 1] > v {
+            raw_cuts[j] = raw_cuts[j - 1];
+            j -= 1;
+        }
+        raw_cuts[j] = v;
+    }
+
+    // Deduplicate and enforce <= N_ATOMS_MAX atoms
     let mut blk_t_start = [0usize; N_ATOMS_MAX + 1];
     let blk_ll = &mut *(&raw mut SPLIT_BLK_LL);
     let blk_dd = &mut *(&raw mut SPLIT_BLK_DD);
+    let blk_lr_ll = &mut *(&raw mut SPLIT_BLK_LR_LL);
+    let mut blk_lr_d0 = [0u32; N_ATOMS_MAX];
     let mut blk_cost = [0usize; N_ATOMS_MAX];
+
+    let use_lr = bpp == 3;
+    let dual_hist_bits = |ll: &[u32; 286], dd: &[u32; 30], lr_ll: &[u32; 286], lr_d0: u32, blen: usize| -> usize {
+        let c_lz = estimate_block_bits(ll, dd);
+        if use_lr && blen > 0 && blen <= MAX_BLOCK {
+            let mut lr_dd = [0u32; 30];
+            lr_dd[0] = lr_d0;
+            let c_lr = estimate_block_bits(lr_ll, &lr_dd);
+            core::cmp::min(c_lz, c_lr)
+        } else {
+            c_lz
+        }
+    };
+
+    let mut clean_cuts = [0usize; N_ATOMS_MAX + 1];
+    let mut nc = 0usize;
+    let min_gap = if n_cuts > N_ATOMS_MAX { core::cmp::max(64, n_tok / N_ATOMS_MAX) } else { 16 };
+    for i in 0..n_cuts {
+        let c = raw_cuts[i];
+        if nc == 0 {
+            clean_cuts[nc] = c;
+            nc += 1;
+        } else if i + 1 == n_cuts {
+            if c > clean_cuts[nc - 1] {
+                if nc <= N_ATOMS_MAX {
+                    clean_cuts[nc] = c;
+                    nc += 1;
+                } else {
+                    clean_cuts[N_ATOMS_MAX] = c;
+                }
+            }
+        } else if c >= clean_cuts[nc - 1] + min_gap && nc < N_ATOMS_MAX {
+            clean_cuts[nc] = c;
+            nc += 1;
+        }
+    }
+    if nc < 2 {
+        clean_cuts[0] = 0;
+        clean_cuts[1] = n_tok;
+        nc = 2;
+    } else {
+        clean_cuts[nc - 1] = n_tok;
+    }
 
     let mut nb = 0usize;
     blk_t_start[0] = 0;
-    for k in 0..target_atoms {
-        let t0 = (n_tok * k) / target_atoms;
-        let t1 = (n_tok * (k + 1)) / target_atoms;
+    for k in 0..(nc - 1) {
+        let t0 = clean_cuts[k];
+        let t1 = clean_cuts[k + 1];
         if t1 > t0 {
             count_gl_range(t0, t1, &mut blk_ll[nb], &mut blk_dd[nb]);
-            blk_cost[nb] = estimate_block_bits(&blk_ll[nb], &blk_dd[nb]);
+            let b0 = tok_byte(t0);
+            let b1 = tok_byte(t1);
+            if use_lr {
+                blk_lr_d0[nb] = count_lit_rle_slice(&raw[b0..b1], &mut blk_lr_ll[nb]);
+            }
+            blk_cost[nb] = dual_hist_bits(&blk_ll[nb], &blk_dd[nb], &blk_lr_ll[nb], blk_lr_d0[nb], b1 - b0);
             blk_t_start[nb] = t0;
             nb += 1;
             blk_t_start[nb] = t1;
         }
     }
 
-    let tok_byte = |ti: usize| -> usize {
-        if ti >= n_tok { raw_len } else { gl_pos[ti] as usize }
-    };
-
-    // Repeatedly merge the adjacent pair with the highest bit savings (caching pair gains: O(N) instead of O(N^2)!)
+    // Repeatedly merge the adjacent pair with the highest bit savings (O(1) per merge using precomputed histograms!)
     let mut comb_ll = [0u32; 286];
     let mut comb_dd = [0u32; 30];
+    let mut comb_lr_ll = [0u32; 286];
     let mut pair_gain = [i64::MIN; N_ATOMS_MAX];
     let mut pair_cost = [0usize; N_ATOMS_MAX];
 
@@ -1914,9 +2033,12 @@ unsafe fn split_blocks_lz(
                      blk_t_start: &[usize; N_ATOMS_MAX + 1],
                      blk_ll: &[[u32; 286]; MAX_BLOCKS_CAP],
                      blk_dd: &[[u32; 30]; MAX_BLOCKS_CAP],
+                     blk_lr_ll: &[[u32; 286]; MAX_BLOCKS_CAP],
+                     blk_lr_d0: &[u32; N_ATOMS_MAX],
                      blk_cost: &[usize; N_ATOMS_MAX],
                      comb_ll: &mut [u32; 286],
-                     comb_dd: &mut [u32; 30]|
+                     comb_dd: &mut [u32; 30],
+                     comb_lr_ll: &mut [u32; 286]|
      -> (i64, usize) {
         let b_start = tok_byte(blk_t_start[i]);
         let b_end = tok_byte(blk_t_start[i + 2]);
@@ -1930,13 +2052,22 @@ unsafe fn split_blocks_lz(
         for s in 0..30 {
             comb_dd[s] = blk_dd[i][s] + blk_dd[i + 1][s];
         }
-        let mc = estimate_block_bits(comb_ll, comb_dd);
+        let comb_d0 = if use_lr {
+            for s in 0..286 {
+                comb_lr_ll[s] = blk_lr_ll[i][s] + blk_lr_ll[i + 1][s];
+            }
+            comb_lr_ll[256] = 1;
+            blk_lr_d0[i] + blk_lr_d0[i + 1]
+        } else {
+            0
+        };
+        let mc = dual_hist_bits(comb_ll, comb_dd, comb_lr_ll, comb_d0, b_end - b_start);
         let gain = (blk_cost[i] + blk_cost[i + 1]) as i64 - (mc as i64);
         (gain, mc)
     };
 
     for i in 0..nb.saturating_sub(1) {
-        let (g, mc) = calc_pair(i, &blk_t_start, blk_ll, blk_dd, &blk_cost, &mut comb_ll, &mut comb_dd);
+        let (g, mc) = calc_pair(i, &blk_t_start, blk_ll, blk_dd, blk_lr_ll, &blk_lr_d0, &blk_cost, &mut comb_ll, &mut comb_dd, &mut comb_lr_ll);
         pair_gain[i] = g;
         pair_cost[i] = mc;
     }
@@ -1963,11 +2094,22 @@ unsafe fn split_blocks_lz(
         for s in 0..30 {
             blk_dd[best_i][s] += blk_dd[best_i + 1][s];
         }
+        if use_lr {
+            for s in 0..286 {
+                blk_lr_ll[best_i][s] += blk_lr_ll[best_i + 1][s];
+            }
+            blk_lr_ll[best_i][256] = 1;
+            blk_lr_d0[best_i] += blk_lr_d0[best_i + 1];
+        }
         blk_cost[best_i] = pair_cost[best_i];
         for k in (best_i + 1)..(nb - 1) {
             blk_t_start[k] = blk_t_start[k + 1];
             blk_ll[k] = blk_ll[k + 1];
             blk_dd[k] = blk_dd[k + 1];
+            if use_lr {
+                blk_lr_ll[k] = blk_lr_ll[k + 1];
+                blk_lr_d0[k] = blk_lr_d0[k + 1];
+            }
             blk_cost[k] = blk_cost[k + 1];
         }
         for k in best_i..(nb - 2) {
@@ -1978,23 +2120,35 @@ unsafe fn split_blocks_lz(
         nb -= 1;
         // Recompute ONLY the 2 affected adjacent pairs!
         if best_i > 0 {
-            let (g, mc) = calc_pair(best_i - 1, &blk_t_start, blk_ll, blk_dd, &blk_cost, &mut comb_ll, &mut comb_dd);
+            let (g, mc) = calc_pair(best_i - 1, &blk_t_start, blk_ll, blk_dd, blk_lr_ll, &blk_lr_d0, &blk_cost, &mut comb_ll, &mut comb_dd, &mut comb_lr_ll);
             pair_gain[best_i - 1] = g;
             pair_cost[best_i - 1] = mc;
         }
         if best_i + 1 < nb {
-            let (g, mc) = calc_pair(best_i, &blk_t_start, blk_ll, blk_dd, &blk_cost, &mut comb_ll, &mut comb_dd);
+            let (g, mc) = calc_pair(best_i, &blk_t_start, blk_ll, blk_dd, blk_lr_ll, &blk_lr_d0, &blk_cost, &mut comb_ll, &mut comb_dd, &mut comb_lr_ll);
             pair_gain[best_i] = g;
             pair_cost[best_i] = mc;
         }
     }
 
-    // Pass 2: Slide each surviving boundary left/right to pinpoint exact optimal cut!
+    // Pass 2: Slide each surviving non-filter-aligned boundary left/right using fast O(tokens) LZ77 scoring!
+    for i in 0..nb {
+        blk_cost[i] = estimate_block_bits(&blk_ll[i], &blk_dd[i]);
+    }
     for _pass in 0..2 {
         for i in 1..nb {
             let l_tok = blk_t_start[i - 1];
             let cur_m = blk_t_start[i];
             let r_tok = blk_t_start[i + 1];
+            let cur_b = tok_byte(cur_m);
+            if stride_plus_1 >= 2
+                && cur_b >= stride_plus_1
+                && cur_b < raw_len
+                && cur_b % stride_plus_1 == 0
+                && raw[cur_b] != raw[cur_b - stride_plus_1]
+            {
+                continue;
+            }
             let span_l = cur_m - l_tok;
             let span_r = r_tok - cur_m;
             if span_l < 160 || span_r < 160 {
@@ -2161,54 +2315,9 @@ unsafe fn populate_block_match_cache(
         let run1_u = run1 as usize;
         let run_b_u = run_b as usize;
 
-        // O(1) Interior Run Skip: inside a long constant/pixel run (> 258 bytes),
-        // avoid polluting BT4/HC3 and avoid expensive walks while preserving anchor every 512 bytes!
-        let interior_r1 = max_l == MAX_MATCH
-            && run1_u >= MAX_MATCH + 1
-            && p > block_start
-            && data[p - 1] == data[p]
-            && (p & 511) != 0;
-
-        let interior_rb = !interior_r1
-            && bpp > 1
-            && max_l == MAX_MATCH
-            && run_b_u >= MAX_MATCH + bpp
-            && p >= block_start + bpp
-            && (p & 511) >= bpp
-            && data[p - bpp..p] == data[p..p + bpp];
-
-        if interior_r1 || interior_rb {
-            let base = rel * MAX_SEGS_PER_POS;
-            let mut nm = 0usize;
-            if interior_r1 {
-                mc_end[base + nm] = (MAX_MATCH - 3) as u8;
-                mc_dist[base + nm] = 1;
-                nm += 1;
-            } else {
-                if p > 0 && data[p - 1] == data[p] && run1_u >= MIN_MATCH {
-                    mc_end[base + nm] = (core::cmp::min(MAX_MATCH, run1_u) - 3) as u8;
-                    mc_dist[base + nm] = 1;
-                    nm += 1;
-                }
-                mc_end[base + nm] = (MAX_MATCH - 3) as u8;
-                mc_dist[base + nm] = bpp as u16;
-                nm += 1;
-            }
-            // Also check 1-row-up vertical stride (could have cheaper ds Huffman code!)
-            if stride_plus_1 > bpp && p >= stride_plus_1 && stride_plus_1 < WINDOW_SIZE {
-                let cp = p - stride_plus_1;
-                if data[cp] == data[p] && data[cp + 1] == data[p + 1] && data[cp + 2] == data[p + 2] {
-                    let l = 3 + match_len_fast(data, cp + 3, p + 3, max_l - 3);
-                    if l >= MIN_MATCH {
-                        mc_end[base + nm] = (l - 3) as u8;
-                        mc_dist[base + nm] = stride_plus_1 as u16;
-                        nm += 1;
-                    }
-                }
-            }
-            mc_count[rel] = nm as u8;
-            continue;
-        }
+        // Maintain full HC3/H6/BT4 indexing across constant runs (no interior skip!) so run-to-glyph
+        // transitions always remain discoverable across the full 32KB window!
+        let _ = (max_l, run1_u, run_b_u);
 
         // Update HC3 and H6 (6-byte hash skips 4-byte prefix collisions in low-color / text streams!)
         let h3 = hash3(data, p);
@@ -2368,8 +2477,8 @@ unsafe fn populate_block_match_cache(
             }
         }
 
-        // 3. BT4 Binary Search Tree (always maintain full tree integrity except on interior_r1/interior_rb!)
-        if tree_max_l >= 4 {
+        // 3. BT4 Binary Search Tree (skipped only when fast_covered already reaches max_l!)
+        if tree_max_l >= 4 && fast_covered < max_l {
             let h4 = hash4_17(data, p);
             let mut cur_p1 = bt_head[h4];
             bt_head[h4] = (p + 1) as u32;
@@ -2380,9 +2489,7 @@ unsafe fn populate_block_match_cache(
             let mut prev_cp = p;
             let mut steps = 0usize;
             let mut spliced = false;
-            let eff_bt_depth = if fast_covered >= max_l {
-                12
-            } else if fast_covered >= 64 {
+            let eff_bt_depth = if fast_covered >= 64 {
                 core::cmp::min(28, bt_depth)
             } else {
                 bt_depth
@@ -2432,7 +2539,13 @@ unsafe fn populate_block_match_cache(
             let mut cur_p1 = prev6_p1;
             let mut steps = 0usize;
             let mut prev_cp = p;
-            let lim6 = if bpp == 1 { 20 } else { 12 };
+            let lim6 = if bt_depth <= 20 {
+                6
+            } else if bpp == 1 {
+                32
+            } else {
+                16
+            };
             while cur_p1 > 0 && steps < lim6 {
                 let cp = (cur_p1 - 1) as usize;
                 if cp >= prev_cp {
@@ -2518,7 +2631,7 @@ unsafe fn populate_block_match_cache(
             let mut cur_p1 = head[trans_h];
             let mut t_steps = 0usize;
             let mut prev_end = p + trans_off + 1;
-            let t_lim = core::cmp::min(32, bt_depth);
+            let t_lim = core::cmp::min(64, bt_depth);
             while cur_p1 > 0 && t_steps < t_lim {
                 let end_cp = (cur_p1 - 1) as usize;
                 if end_cp >= prev_end || end_cp < trans_off {
@@ -2655,7 +2768,7 @@ fn fixed_entropy_costs(counts: &[u32], out_costs: &mut [u32]) {
         } else {
             let bits = tot_l2 - fast_log2_f64(c as f64);
             let q6 = (bits * 64.0 + 0.5) as u32;
-            out_costs[i] = q6.clamp(32, 15 * 64);
+            out_costs[i] = q6.clamp(64, 15 * 64);
         }
     }
 }
@@ -2737,8 +2850,8 @@ unsafe fn zopfli_optimize_block_tokens(
             let mut basin_best_d = d_counts;
             let mut stale_iters = 0usize;
 
-            let cont_iters = if max_it > 2 { max_it - 2 } else { max_it };
-            let disc_iters = max_it - cont_iters;
+            let disc_iters = if max_it >= 4 { 2 } else if max_it == 3 { 1 } else { 0 };
+            let cont_iters = max_it - disc_iters;
 
             for phase in 0..(cont_iters + disc_iters) {
                 let is_disc = phase >= cont_iters;
@@ -3147,13 +3260,12 @@ unsafe fn zopfli_optimize_block_tokens(
 }
 
 #[inline]
-fn eval_slice_lit_rle_bits(slice: &[u8]) -> usize {
-    let n = slice.len();
-    if n == 0 {
-        return 10;
+fn count_lit_rle_slice(slice: &[u8], ll: &mut [u32; 286]) -> u32 {
+    for x in ll.iter_mut() {
+        *x = 0;
     }
-    let mut ll = [0u32; 286];
-    let mut dd = [0u32; 30];
+    let n = slice.len();
+    let mut d0 = 0u32;
     let mut i = 0usize;
     while i < n {
         let b = slice[i];
@@ -3165,7 +3277,7 @@ fn eval_slice_lit_rle_bits(slice: &[u8]) -> usize {
             }
             if r >= 4 {
                 ll[LEN_SYMBOL[r] as usize] += 1;
-                dd[0] += 1;
+                d0 += 1;
                 i += r;
                 continue;
             }
@@ -3174,6 +3286,16 @@ fn eval_slice_lit_rle_bits(slice: &[u8]) -> usize {
         i += 1;
     }
     ll[256] = 1;
+    d0
+}
+
+fn eval_slice_lit_rle_bits(slice: &[u8]) -> usize {
+    if slice.is_empty() {
+        return 10;
+    }
+    let mut ll = [0u32; 286];
+    let mut dd = [0u32; 30];
+    dd[0] = count_lit_rle_slice(slice, &mut ll);
     estimate_block_bits(&ll, &dd)
 }
 
@@ -3386,9 +3508,9 @@ unsafe fn eval_slice_lz77_bits_stamped(
 #[no_mangle]
 pub unsafe extern "C" fn estimate_raw_bytes(raw_len: usize, bpp: usize, stride_plus_1: usize) -> usize {
     let raw = core::slice::from_raw_parts(&raw const IN_BUF as *const u8, raw_len);
-    let n_tok = fast_lazy_lz77(raw, bpp, stride_plus_1, 32);
+    let n_tok = fast_lazy_lz77(raw, bpp, stride_plus_1, 16);
     let mut boundaries = [0usize; MAX_BLOCKS_CAP + 1];
-    let nb = split_blocks_lz(n_tok, raw_len, 24, &mut boundaries);
+    let nb = split_blocks_lz(raw, bpp, stride_plus_1, n_tok, raw_len, 24, &mut boundaries);
     let gl_pos = &*(&raw const GL_POS);
     let mut total_bits = 0usize;
     let mut t0 = 0usize;
@@ -3855,21 +3977,21 @@ pub unsafe extern "C" fn zopfli_compress_raw(
 
     let mut boundaries = [0usize; MAX_BLOCKS_CAP + 1];
     let max_blocks = if raw_len <= 1_000_000 { 24 } else { 36 };
-    let num_blocks = split_blocks_lz(n_tok_init, raw_len, max_blocks, &mut boundaries);
+    let num_blocks = split_blocks_lz(raw, bpp, stride_plus_1, n_tok_init, raw_len, max_blocks, &mut boundaries);
 
     let (base_bt, base_hc3, base_iters) = if raw_len <= 1_000_000 {
-        (64usize, 16usize, 6usize)
+        (80usize, 20usize, 6usize)
     } else if raw_len <= 2_800_000 {
-        (48usize, 12usize, 5usize)
+        (56usize, 14usize, 5usize)
     } else {
-        (40usize, 10usize, 5usize)
+        (48usize, 12usize, 5usize)
     };
     let (bt_depth, hc3_lim, n_iters) = if effort_scale == 0 {
         (base_bt, base_hc3, base_iters)
     } else if effort_scale == 1 {
-        ((base_bt * 2) / 3, (base_hc3 * 2) / 3, 4usize)
+        ((base_bt * 3) / 5, (base_hc3 * 3) / 5, 4usize)
     } else {
-        (core::cmp::max(16, base_bt / 2), core::cmp::max(6, base_hc3 / 2), 3usize)
+        (18usize, 5usize, 3usize)
     };
 
     reset_lz_hash();
